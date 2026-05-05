@@ -57,14 +57,24 @@ class ChannelRuntime:
 
     agent: Any = None
     thread_id: str | None = None
+    checkpointer: Any = None
 
-    def bind(self, agent: Any, thread_id: str | None) -> None:
+    def bind(
+        self,
+        agent: Any,
+        thread_id: str | None,
+        *,
+        checkpointer: Any = None,
+    ) -> None:
         self.agent = agent
         self.thread_id = thread_id
+        if checkpointer is not None:
+            self.checkpointer = checkpointer
 
     def clear(self) -> None:
         self.agent = None
         self.thread_id = None
+        self.checkpointer = None
 
 
 @dataclass

@@ -161,10 +161,9 @@ def test_hook_noop_when_thread_id_unchanged():
     assert holder["thread_id"] == "same-tid"
 
 
-def test_hook_skips_resume_warning_when_thread_unchanged():
+def test_hook_does_not_warn_when_thread_unchanged():
     """Bare ``/resume`` with no argument prints usage but leaves
-    ``ctx.thread_id`` unchanged — the in-memory-state warning must NOT
-    fire because no resume actually happened."""
+    ``ctx.thread_id`` unchanged."""
     holder = {"agent": "a", "thread_id": "original-tid"}
     hook = _make_serve_cmd_completed_hook(holder)
 
@@ -180,9 +179,9 @@ def test_hook_skips_resume_warning_when_thread_unchanged():
     ctx.ui.flush.assert_not_called()
 
 
-def test_hook_emits_resume_warning_when_thread_changed():
-    """``/resume <tid>`` that actually changes thread_id must surface
-    the in-memory-state warning via ``ctx.ui``."""
+def test_hook_does_not_warn_when_thread_changed():
+    """Serve now uses the persistent checkpointer, so resume should not
+    emit the old in-memory-state warning."""
     holder = {"agent": "a", "thread_id": "original-tid"}
     hook = _make_serve_cmd_completed_hook(holder)
 
@@ -196,15 +195,9 @@ def test_hook_emits_resume_warning_when_thread_changed():
 
     _run(hook(ctx, "a", cmd))
 
-    ctx.ui.append_system.assert_called_once()
-    warn_text, warn_kwargs = (
-        ctx.ui.append_system.call_args.args,
-        ctx.ui.append_system.call_args.kwargs,
-    )
-    assert "in-memory state" in warn_text[0]
-    assert "abc12345" in warn_text[0]
-    assert warn_kwargs.get("style") == "yellow"
-    ctx.ui.flush.assert_awaited_once()
+    assert holder["thread_id"] == "abc12345-resumed-tid"
+    ctx.ui.append_system.assert_not_called()
+    ctx.ui.flush.assert_not_called()
 
 
 def test_start_new_session_cb_rotates_thread_id():
@@ -313,10 +306,12 @@ def test_serve_process_message_uses_runtime_workspace_from_holder():
         "thread_id": "tid",
         "workspace_dir": "/restored-workspace",
     }
-    captured: dict[str, str] = {}
+    captured: dict[str, object] = {}
+    checkpointer = object()
 
     async def _fake_dispatch(*args, **kwargs):
         captured["slash_workspace"] = kwargs["workspace_dir"]
+        captured["checkpointer"] = kwargs["checkpointer"]
         return False
 
     def _fake_build_metadata(workspace_dir: str, _model: str | None):
@@ -341,7 +336,9 @@ def test_serve_process_message_uses_runtime_workspace_from_holder():
             model="model",
             workspace_dir="/startup-workspace",
             show_thinking=False,
+            checkpointer=checkpointer,
         )
 
     assert captured["slash_workspace"] == "/restored-workspace"
     assert captured["meta_workspace"] == "/restored-workspace"
+    assert captured["checkpointer"] is checkpointer

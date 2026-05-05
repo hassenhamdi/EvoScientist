@@ -606,16 +606,18 @@ def test_execute_command_line_help():
     _run(_case())
 
 
-def test_execute_command_line_passes_channel_runtime():
+def test_execute_command_line_passes_channel_runtime_and_checkpointer():
     async def _case():
         from EvoScientist.commands.base import ChannelRuntime
 
         runtime = ChannelRuntime(agent="runtime-agent", thread_id="thread-1")
+        checkpointer = object()
         captured = {}
 
         async def _fake_execute(command_line, ctx):
             captured["command_line"] = command_line
             captured["channel_runtime"] = ctx.channel_runtime
+            captured["checkpointer"] = ctx.checkpointer
             return True
 
         with patch(
@@ -627,11 +629,132 @@ def test_execute_command_line_passes_channel_runtime():
                 thread_id="thread-1",
                 agent="agent",
                 workspace_dir=None,
+                checkpointer=checkpointer,
                 channel_runtime=runtime,
             )
 
         assert result.executed is True
         assert captured["command_line"] == "/current"
+        assert captured["channel_runtime"] is runtime
+        assert captured["checkpointer"] is checkpointer
+
+    _run(_case())
+
+
+def test_webui_commands_execute_uses_runtime_checkpointer(monkeypatch):
+    async def _case():
+        from EvoScientist.commands.base import ChannelRuntime
+
+        checkpointer = object()
+        runtime = ChannelRuntime(
+            agent="runtime-agent",
+            thread_id="thread-1",
+            checkpointer=checkpointer,
+        )
+        channel = WebUIChannel(WebUIConfig())
+        captured: dict[str, object] = {}
+
+        class _Request:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+                self.query: dict[str, str] = {}
+
+            async def json(self):
+                return {"threadId": "thread-1", "command": "/current"}
+
+        class _Result:
+            executed = True
+            resolved_thread_id = "thread-1"
+
+            def to_dict(self):
+                return {"executed": True, "outputs": []}
+
+        async def _fake_execute_command_line(command_line, **kwargs):
+            captured["command_line"] = command_line
+            captured.update(kwargs)
+            return _Result()
+
+        async def _fake_workspace(_thread_id: str):
+            return "/tmp/ws"
+
+        monkeypatch.setattr(channel, "_resolve_command_runtime", lambda: runtime)
+        monkeypatch.setattr(channel, "_resolve_command_agent", lambda: "runtime-agent")
+        monkeypatch.setattr(channel, "_resolve_command_workspace", _fake_workspace)
+        monkeypatch.setattr(
+            "EvoScientist.channels.webui.channel.execute_command_line",
+            _fake_execute_command_line,
+        )
+
+        response = await channel._handle_commands_execute(_Request())
+
+        assert response.status == 200
+        assert captured["command_line"] == "/current"
+        assert captured["checkpointer"] is checkpointer
+        assert captured["channel_runtime"] is runtime
+
+    _run(_case())
+
+
+def test_webui_model_switch_uses_runtime_checkpointer(monkeypatch):
+    async def _case():
+        from EvoScientist.commands.base import ChannelRuntime
+
+        checkpointer = object()
+        runtime = ChannelRuntime(
+            agent="runtime-agent",
+            thread_id="thread-1",
+            checkpointer=checkpointer,
+        )
+        channel = WebUIChannel(WebUIConfig())
+        captured: dict[str, object] = {}
+
+        class _Request:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+                self.query: dict[str, str] = {}
+
+            async def json(self):
+                return {
+                    "threadId": "thread-1",
+                    "modelName": "claude-sonnet-4-6",
+                    "provider": "anthropic",
+                }
+
+        class _Result:
+            executed = True
+            resolved_thread_id = "thread-1"
+
+            def to_dict(self):
+                return {"executed": True, "outputs": []}
+
+        async def _fake_execute_command_line(command_line, **kwargs):
+            captured["command_line"] = command_line
+            captured.update(kwargs)
+            return _Result()
+
+        async def _fake_workspace(_thread_id: str):
+            return "/tmp/ws"
+
+        async def _fake_models_overview():
+            return {"providers": [], "current": {"model": "", "provider": ""}}
+
+        monkeypatch.setattr(channel, "_resolve_command_runtime", lambda: runtime)
+        monkeypatch.setattr(channel, "_resolve_command_agent", lambda: "runtime-agent")
+        monkeypatch.setattr(channel, "_resolve_command_workspace", _fake_workspace)
+        monkeypatch.setattr(
+            "EvoScientist.channels.webui.channel.execute_command_line",
+            _fake_execute_command_line,
+        )
+        monkeypatch.setattr(
+            "EvoScientist.channels.webui.channel.get_models_overview",
+            _fake_models_overview,
+        )
+
+        response = await channel._handle_ui_models_switch(_Request())
+
+        assert response.status == 200
+        assert captured["command_line"] == "/model claude-sonnet-4-6 anthropic"
+        assert captured["checkpointer"] is checkpointer
         assert captured["channel_runtime"] is runtime
 
     _run(_case())

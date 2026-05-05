@@ -248,7 +248,11 @@ async def _sync_tui_command_completion(
     if _channels_is_running():
         runtime_agent = ctx.agent if ctx.agent is not None else app._agent_loader.agent
         if runtime_agent is not None:
-            app._channel_runtime.bind(runtime_agent, app._conversation_tid)
+            app._channel_runtime.bind(
+                runtime_agent,
+                app._conversation_tid,
+                checkpointer=getattr(app, "_checkpointer", None),
+            )
 
     await app._refresh_status_snapshot(reset_streaming_text=True)
 
@@ -436,7 +440,7 @@ def run_textual_interactive(
             self._background_tasks: set[asyncio.Task] = set()
             from ..commands.base import ChannelRuntime
 
-            self._channel_runtime = ChannelRuntime()
+            self._channel_runtime = ChannelRuntime(checkpointer=checkpointer)
             self._quit_pending: bool = False
             self._current_model: str | None = model
             self._current_provider: str | None = provider
@@ -474,7 +478,11 @@ def run_textual_interactive(
             if workspace_key:
                 self._workspace_agents[workspace_key] = agent
             if _channels_is_running():
-                self._channel_runtime.bind(agent, self._conversation_tid)
+                self._channel_runtime.bind(
+                    agent,
+                    self._conversation_tid,
+                    checkpointer=self._checkpointer,
+                )
             self._finish_loader_widget()
             self._render_status()
 
@@ -2430,11 +2438,11 @@ def run_textual_interactive(
                     channel=msg.channel_ref,
                     metadata=msg.metadata,
                     send_async=_send_to_channel,
-                    fallback_hitl_prompt=lambda action_requests: _ch_mod.channel_hitl_prompt(
-                        action_requests, msg
+                    fallback_hitl_prompt=lambda action_requests: (
+                        _ch_mod.channel_hitl_prompt(action_requests, msg)
                     ),
-                    fallback_ask_user_prompt=lambda ask_user_data: _ch_mod.channel_ask_user_prompt(
-                        ask_user_data, msg
+                    fallback_ask_user_prompt=lambda ask_user_data: (
+                        _ch_mod.channel_ask_user_prompt(ask_user_data, msg)
                     ),
                     registry=runtime_registry,
                 )

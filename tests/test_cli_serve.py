@@ -56,10 +56,21 @@ def _run_serve_once(
     ask_user: bool = False,
 ):
     import EvoScientist.config as config_mod
+    import EvoScientist.sessions as sessions_mod
 
     order: list[tuple[str, str | None]] = []
     captured: dict[str, object] = {}
     printed: list[str] = []
+    fake_checkpointer = object()
+
+    class _FakeCheckpointerContext:
+        async def __aenter__(self):
+            captured["checkpointer_entered"] = True
+            return fake_checkpointer
+
+        async def __aexit__(self, exc_type, exc, tb):
+            captured["checkpointer_closed"] = True
+            return False
 
     def _fake_set_workspace_root(path):
         order.append(("set_workspace_root", str(path)))
@@ -69,6 +80,7 @@ def _run_serve_once(
 
     def _fake_load_agent(workspace_dir=None, checkpointer=None, config=None):
         captured["workspace_dir"] = workspace_dir
+        captured["checkpointer"] = checkpointer
         return object()
 
     def _fake_start_channels_bus_mode(cfg, agent, thread_id, *, send_thinking=None):
@@ -107,6 +119,11 @@ def _run_serve_once(
 
     monkeypatch.setattr(config_mod, "get_effective_config", _fake_get_effective_config)
     monkeypatch.setattr(config_mod, "apply_config_to_env", lambda _cfg: None)
+    monkeypatch.setattr(
+        sessions_mod,
+        "get_checkpointer",
+        lambda: _FakeCheckpointerContext(),
+    )
 
     if cwd is not None:
         monkeypatch.setattr(commands.os, "getcwd", lambda: cwd)
@@ -120,6 +137,7 @@ def _run_serve_once(
         ask_user=ask_user,
     )
     captured["printed"] = printed
+    captured["expected_checkpointer"] = fake_checkpointer
     return order, captured
 
 
@@ -182,6 +200,17 @@ def test_serve_process_message_updates_runtime_assistant(monkeypatch, tmp_path):
     assert bridge_metadata["workspace_dir"] == str(tmp_path)
     assert bridge_metadata["model"] == "test-model"
     assert bridge_metadata["webui_request_id"] == "req-1"
+
+
+def test_serve_loads_agent_with_persistent_checkpointer(monkeypatch, tmp_path):
+    ws = str((tmp_path / "ws").resolve())
+    config = _make_config(default_workdir=ws)
+
+    _, captured = _run_serve_once(monkeypatch, config, workdir=ws)
+
+    assert captured["checkpointer_entered"] is True
+    assert captured["checkpointer"] is captured["expected_checkpointer"]
+    assert captured["checkpointer_closed"] is True
 
 
 def test_serve_workdir_has_highest_priority_and_sets_root_before_ensure(

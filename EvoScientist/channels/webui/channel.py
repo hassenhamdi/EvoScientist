@@ -1372,6 +1372,10 @@ class WebUIChannel(Channel, WebhookMixin):
         except Exception:
             return None
 
+    def _resolve_command_checkpointer(self) -> Any:
+        runtime = self._resolve_command_runtime()
+        return getattr(runtime, "checkpointer", None) if runtime is not None else None
+
     async def _resolve_command_workspace(self, thread_id: str) -> str | None:
         try:
             from ...sessions import get_thread_metadata
@@ -1492,6 +1496,7 @@ class WebUIChannel(Channel, WebhookMixin):
             thread_id=thread_id,
             agent=self._resolve_command_agent(),
             workspace_dir=workspace_dir,
+            checkpointer=self._resolve_command_checkpointer(),
             channel_runtime=self._resolve_command_runtime(),
         )
         result_payload = result.to_dict()
@@ -1673,6 +1678,7 @@ class WebUIChannel(Channel, WebhookMixin):
             thread_id=thread_id,
             agent=self._resolve_command_agent(),
             workspace_dir=workspace_dir,
+            checkpointer=self._resolve_command_checkpointer(),
             channel_runtime=self._resolve_command_runtime(),
         )
         result_payload = result.to_dict()

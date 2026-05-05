@@ -600,6 +600,7 @@ def cmd_interactive(
         """Async main loop with prompt_async and channel queue checking."""
         nonlocal model
         async with get_checkpointer() as checkpointer:
+            channel_runtime.checkpointer = checkpointer
             # Lifecycle callbacks (new / resume) need ``checkpointer``
             # in scope — define the ``rich_ui`` adapter here rather than
             # at the outer function level.
@@ -946,11 +947,11 @@ def cmd_interactive(
                         channel=msg.channel_ref,
                         metadata=msg.metadata,
                         send_async=_send_to_channel,
-                        fallback_hitl_prompt=lambda action_requests: _ch_mod.channel_hitl_prompt(
-                            action_requests, msg
+                        fallback_hitl_prompt=lambda action_requests: (
+                            _ch_mod.channel_hitl_prompt(action_requests, msg)
                         ),
-                        fallback_ask_user_prompt=lambda ask_user_data: _ch_mod.channel_ask_user_prompt(
-                            ask_user_data, msg
+                        fallback_ask_user_prompt=lambda ask_user_data: (
+                            _ch_mod.channel_ask_user_prompt(ask_user_data, msg)
                         ),
                         registry=runtime_registry,
                     )

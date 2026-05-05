@@ -566,13 +566,6 @@ def _make_serve_cmd_completed_hook(
     the new handles on subsequent messages.  Also keeps
     ``channel_runtime`` in sync so the bus sees the new values.
 
-    For ``/resume`` specifically, surface a user-visible warning via
-    ``ctx.ui``: serve uses ``InMemorySaver`` (not the SQLite
-    checkpointer the interactive CLI uses), so historical state for
-    any persisted thread is not available — the resumed thread will
-    start fresh.  Without this the ``/resume`` command appears to
-    succeed silently from the channel user's POV.
-
     Extracted from ``_serve_process_message`` so it can be unit tested
     without spinning up the whole serve loop.
     """
@@ -588,9 +581,7 @@ def _make_serve_cmd_completed_hook(
         # up the new id here so subsequent messages run on the resumed
         # thread instead of the one captured at serve startup.  A bare
         # ``/resume`` with no argument just prints usage and leaves
-        # ``ctx.thread_id`` unchanged — ``thread_changed`` gates both
-        # the adoption and the user-facing warning so neither fires in
-        # that case.
+        # ``ctx.thread_id`` unchanged.
         new_tid = getattr(ctx, "thread_id", None)
         thread_changed = bool(new_tid) and new_tid != agent_holder.get("thread_id")
         if thread_changed:
@@ -601,21 +592,6 @@ def _make_serve_cmd_completed_hook(
         new_workspace = getattr(ctx, "workspace_dir", None)
         if new_workspace and new_workspace != agent_holder.get("workspace_dir"):
             agent_holder["workspace_dir"] = new_workspace
-
-        # Surface the in-memory-state limitation to the channel user
-        # for ``/resume`` so the missing history isn't silent.  Flush
-        # is required because ``cmd_manager.execute`` already flushed
-        # the command's own output before calling this hook.
-        if getattr(cmd, "name", None) == "/resume" and thread_changed:
-            try:
-                ctx.ui.append_system(
-                    "Note: serve mode uses in-memory state — "
-                    f"thread {new_tid[:8]} starts without prior history.",
-                    style="yellow",
-                )
-                await ctx.ui.flush()
-            except Exception:  # pragma: no cover — defensive
-                pass
 
     return _hook
 
@@ -664,6 +640,7 @@ def _serve_process_message(
     on_cmd_completed: Callable[..., Awaitable[None]] | None = None,
     start_new_session_cb: Callable[[], None] | None = None,
     channel_runtime: Any | None = None,
+    checkpointer: Any = None,
 ) -> None:
     """Process a single channel message in headless serve mode.
 
@@ -708,6 +685,11 @@ def _serve_process_message(
     effective_thread_id = (
         str((msg.metadata or {}).get("thread_id", "")).strip()
         or agent_holder["thread_id"]
+    )
+    effective_checkpointer = (
+        checkpointer
+        if checkpointer is not None
+        else getattr(channel_runtime, "checkpointer", None)
     )
 
     console.print(
@@ -758,7 +740,7 @@ def _serve_process_message(
                     agent=agent_holder["agent"],
                     thread_id=effective_thread_id,
                     workspace_dir=runtime_workspace,
-                    checkpointer=None,
+                    checkpointer=effective_checkpointer,
                     append_system=lambda t, s="dim": console.print(t, style=s),
                     start_new_session_cb=start_new_session_cb
                     or _make_serve_start_new_session_cb(agent_holder, channel_runtime),
@@ -884,6 +866,10 @@ def _serve_drain_notifications(
     model: str | None,
     workspace_dir: str,
     show_thinking: bool,
+    on_cmd_completed: Callable[..., Awaitable[None]] | None = None,
+    start_new_session_cb: Callable[[], None] | None = None,
+    channel_runtime: Any | None = None,
+    checkpointer: Any = None,
 ) -> None:
     """Drain the async-task notification queue in headless serve mode.
 
@@ -1043,9 +1029,40 @@ def serve(
     # async sub-agents inherit the CLI's workspace via EVOSCIENTIST_WORKSPACE_DIR).
     _ensure_async_subagent_server(config, workspace_dir=ws)
 
+    import asyncio
+    import sys
+
+    from ..sessions import generate_thread_id, get_checkpointer
+
+    try:
+        _previous_event_loop = asyncio.get_event_loop_policy().get_event_loop()
+    except RuntimeError:
+        _previous_event_loop = None
+    _serve_checkpointer_loop = asyncio.new_event_loop()
+    _serve_checkpointer_cm = get_checkpointer()
+    checkpointer = None
+    try:
+        asyncio.set_event_loop(_serve_checkpointer_loop)
+        checkpointer = _serve_checkpointer_loop.run_until_complete(
+            _serve_checkpointer_cm.__aenter__()
+        )
+    except Exception:
+        _serve_checkpointer_loop.close()
+        asyncio.set_event_loop(_previous_event_loop)
+        raise
+
     console.print("[dim]Loading agent...[/dim]")
-    agent = _load_agent(workspace_dir=ws, config=config)
-    from ..sessions import generate_thread_id
+    try:
+        agent = _load_agent(workspace_dir=ws, checkpointer=checkpointer, config=config)
+    except Exception:
+        try:
+            _serve_checkpointer_loop.run_until_complete(
+                _serve_checkpointer_cm.__aexit__(*sys.exc_info())
+            )
+        finally:
+            _serve_checkpointer_loop.close()
+            asyncio.set_event_loop(_previous_event_loop)
+        raise
 
     tid = generate_thread_id()
 
@@ -1061,7 +1078,11 @@ def serve(
 
     from ..commands.base import ChannelRuntime
 
-    channel_runtime = ChannelRuntime(agent=agent, thread_id=tid)
+    channel_runtime = ChannelRuntime(
+        agent=agent,
+        thread_id=tid,
+        checkpointer=checkpointer,
+    )
 
     # Build the slash-dispatch callbacks once; the poll loop reuses
     # them for every inbound message.  Without this hoist each message
@@ -1073,13 +1094,23 @@ def serve(
         agent_holder, channel_runtime
     )
 
-    _start_channels_bus_mode(
-        config,
-        agent,
-        tid,
-        send_thinking=effective_channel_thinking,
-    )
-    _set_channel_runtime(channel_runtime)
+    try:
+        _start_channels_bus_mode(
+            config,
+            agent,
+            tid,
+            send_thinking=effective_channel_thinking,
+        )
+        _set_channel_runtime(channel_runtime)
+    except Exception:
+        try:
+            _serve_checkpointer_loop.run_until_complete(
+                _serve_checkpointer_cm.__aexit__(*sys.exc_info())
+            )
+        finally:
+            _serve_checkpointer_loop.close()
+            asyncio.set_event_loop(_previous_event_loop)
+        raise
     console.print("[green]Serve mode started (bus mode).[/green]")
 
     console.print(f"[dim]Thread: {tid}[/dim]")
@@ -1154,6 +1185,10 @@ def serve(
                     model=config.model,
                     workspace_dir=ws,
                     show_thinking=effective_channel_thinking,
+                    on_cmd_completed=_serve_on_cmd_completed,
+                    start_new_session_cb=_serve_start_new_session_cb,
+                    channel_runtime=channel_runtime,
+                    checkpointer=checkpointer,
                 )
     except KeyboardInterrupt:
         shutdown_event.set()
@@ -1162,6 +1197,13 @@ def serve(
         signal.signal(signal.SIGTERM, _orig_sigterm)
         console.print("\n[dim]Shutting down...[/dim]")
         _channels_stop(runtime=channel_runtime)
+        try:
+            _serve_checkpointer_loop.run_until_complete(
+                _serve_checkpointer_cm.__aexit__(None, None, None)
+            )
+        finally:
+            _serve_checkpointer_loop.close()
+            asyncio.set_event_loop(_previous_event_loop)
         console.print("[dim]Stopped.[/dim]")
 
 
