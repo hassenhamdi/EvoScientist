@@ -72,6 +72,7 @@ qq = [
     "cryptography>=41.0",
     "qrcode>=7.4",
 ]
+webui = ["aiohttp>=3.9"]
 stt = ["faster-whisper>=1.0"]
 oauth = ["ccproxy-api>=0.2.7"]
 all-channels = [
