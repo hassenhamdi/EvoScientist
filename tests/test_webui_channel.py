@@ -1,8 +1,10 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from EvoScientist.channels.bus import MessageBus
 from EvoScientist.channels.bus.events import InboundMessage, OutboundMessage
@@ -20,7 +22,11 @@ from EvoScientist.runtime.command_runtime import (
     build_command_catalog,
     execute_command_line,
 )
-from EvoScientist.runtime.native_ui import get_workspace_tree
+from EvoScientist.runtime.native_ui import (
+    get_models_overview,
+    get_workspace_tree,
+    set_provider_base_url,
+)
 from EvoScientist.runtime.thread_registry import ThreadRuntimeRegistry
 
 
@@ -510,7 +516,10 @@ def test_command_catalog_exposes_native_ui_actions():
     catalog = build_command_catalog()
     by_name = {entry["name"]: entry for entry in catalog}
 
+    assert by_name["/help"]["nativeAction"] == "show_help"
     assert by_name["/threads"]["nativeAction"] == "show_threads"
+    assert by_name["/delete"]["nativeAction"] == "delete_thread"
+    assert by_name["/model"]["nativeAction"] == "switch_model"
     assert by_name["/evoskills"]["nativeAction"] == "browse_skills"
     assert by_name["/install-mcp"]["nativeAction"] == "browse_mcp"
     assert by_name["/channel"]["nativeAction"] == "manage_channels"
@@ -523,6 +532,10 @@ def test_webui_routes_include_native_ui_endpoints():
 
     assert ("GET", "/webui/ui/skills") in routes
     assert ("POST", "/webui/ui/skills/install") in routes
+    assert ("GET", "/webui/ui/models") in routes
+    assert ("POST", "/webui/ui/models/switch") in routes
+    assert ("POST", "/webui/ui/providers/key") in routes
+    assert ("POST", "/webui/ui/providers/base-url") in routes
     assert ("GET", "/webui/ui/mcp") in routes
     assert ("POST", "/webui/ui/mcp/install") in routes
     assert ("GET", "/webui/ui/channels") in routes
@@ -532,6 +545,50 @@ def test_webui_routes_include_native_ui_endpoints():
     assert ("GET", "/webui/ui/files/download-all") in routes
     assert ("POST", "/webui/ui/session/shutdown") in routes
     assert ("POST", "/webui/messages") in routes
+
+
+def test_provider_base_url_update_writes_config_and_env(monkeypatch):
+    config = SimpleNamespace(custom_openai_base_url="https://llm.example/v1")
+    saved: dict[str, str] = {}
+
+    def _set_config_value(key, value):
+        saved[key] = value
+        setattr(config, key, value)
+        return True
+
+    monkeypatch.delenv("CUSTOM_OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr("EvoScientist.config.set_config_value", _set_config_value)
+    monkeypatch.setattr("EvoScientist.config.load_config", lambda: config)
+    monkeypatch.setattr("EvoScientist.config.apply_config_to_env", lambda _config: None)
+    monkeypatch.setattr(
+        "EvoScientist.EvoScientist._ensure_config",
+        lambda next_config=None: next_config or config,
+    )
+
+    result = _run(set_provider_base_url("custom-openai", "https://llm.example/v1/"))
+
+    assert result["ok"] is True
+    assert saved == {"custom_openai_base_url": "https://llm.example/v1"}
+    assert os.environ["CUSTOM_OPENAI_BASE_URL"] == "https://llm.example/v1"
+    assert result["auth"]["baseUrl"] == "https://llm.example/v1"
+    assert result["auth"]["supportsBaseUrlUpdate"] is True
+
+
+def test_models_overview_exposes_empty_ollama_provider(monkeypatch):
+    config = SimpleNamespace(model="", provider="", ollama_base_url="")
+
+    monkeypatch.setattr(
+        "EvoScientist.EvoScientist._ensure_config",
+        lambda next_config=None: next_config or config,
+    )
+    monkeypatch.setattr("EvoScientist.llm.models.list_models_by_provider", lambda: [])
+
+    overview = _run(get_models_overview())
+    providers = {entry["provider"]: entry for entry in overview["providers"]}
+
+    assert "ollama" in providers
+    assert providers["ollama"]["models"] == []
+    assert providers["ollama"]["supportsBaseUrlUpdate"] is True
 
 
 def test_execute_command_line_help():
@@ -545,6 +602,37 @@ def test_execute_command_line_help():
         assert result.executed is True
         assert result.command == "/help"
         assert result.outputs
+
+    _run(_case())
+
+
+def test_execute_command_line_passes_channel_runtime():
+    async def _case():
+        from EvoScientist.commands.base import ChannelRuntime
+
+        runtime = ChannelRuntime(agent="runtime-agent", thread_id="thread-1")
+        captured = {}
+
+        async def _fake_execute(command_line, ctx):
+            captured["command_line"] = command_line
+            captured["channel_runtime"] = ctx.channel_runtime
+            return True
+
+        with patch(
+            "EvoScientist.runtime.command_runtime.command_manager.execute",
+            new=_fake_execute,
+        ):
+            result = await execute_command_line(
+                "/current",
+                thread_id="thread-1",
+                agent="agent",
+                workspace_dir=None,
+                channel_runtime=runtime,
+            )
+
+        assert result.executed is True
+        assert captured["command_line"] == "/current"
+        assert captured["channel_runtime"] is runtime
 
     _run(_case())
 

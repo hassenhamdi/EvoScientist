@@ -715,6 +715,7 @@ _bus_loop: asyncio.AbstractEventLoop | None = None
 _bus_thread: threading.Thread | None = None
 _cli_agent: Any = None  # shared agent reference for in-process WebUI/native controls
 _cli_thread_id: str | None = None  # current channel-bound thread id
+_cli_channel_runtime: ChannelRuntime | None = None
 
 
 def _channels_is_running(channel_type: str | None = None) -> bool:
@@ -739,6 +740,18 @@ def _get_running_channel(channel_type: str) -> Any | None:
     return _manager.get_channel(channel_type)
 
 
+def _get_channel_runtime() -> ChannelRuntime | None:
+    """Return the active channel runtime shared with native WebUI controls."""
+    return _cli_channel_runtime
+
+
+def _set_channel_runtime(runtime: ChannelRuntime | None) -> None:
+    """Bind the active channel runtime for native WebUI controls."""
+    global _cli_channel_runtime
+
+    _cli_channel_runtime = runtime
+
+
 def _channels_stop(
     channel_type: str | None = None,
     *,
@@ -751,6 +764,7 @@ def _channels_stop(
     keep a reference via ``ctx.channel_runtime``).
     """
     global _manager, _bus_loop, _bus_thread, _cli_agent, _cli_thread_id
+    global _cli_channel_runtime
 
     if channel_type is None:
         # Stop everything
@@ -770,6 +784,7 @@ def _channels_stop(
         _bus_thread = None
         _cli_agent = None
         _cli_thread_id = None
+        _cli_channel_runtime = None
         if runtime is not None:
             runtime.clear()
         return
@@ -788,6 +803,7 @@ def _channels_stop(
     if _manager and not _manager.running_channels():
         _cli_agent = None
         _cli_thread_id = None
+        _cli_channel_runtime = None
         if runtime is not None:
             runtime.clear()
 
@@ -798,6 +814,7 @@ def _start_channels_bus_mode(
     thread_id: str,
     *,
     send_thinking: bool | None = None,
+    runtime: ChannelRuntime | None = None,
 ) -> None:
     """Start all channels in bus mode with MessageBus + ChannelManager.
 
@@ -805,6 +822,7 @@ def _start_channels_bus_mode(
     ChannelManager, and the inbound consumer.
     """
     global _manager, _bus_loop, _bus_thread, _cli_agent, _cli_thread_id
+    global _cli_channel_runtime
 
     from ..channels.channel_manager import ChannelManager
 
@@ -821,6 +839,7 @@ def _start_channels_bus_mode(
     _manager = mgr
     _cli_agent = agent
     _cli_thread_id = thread_id
+    _cli_channel_runtime = runtime
 
     def _bus_thread_entry():
         global _bus_loop
@@ -1130,6 +1149,7 @@ def _auto_start_channel(
         thread_id,
         send_thinking=send_thinking,
     )
+    _set_channel_runtime(runtime)
     # Bind only after startup succeeds; a failure above must not leave
     # a stale runtime binding pointing at channels that never started.
     if runtime is not None:

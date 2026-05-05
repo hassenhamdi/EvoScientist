@@ -165,6 +165,27 @@ class ChannelCommandUI(CommandUI):
         await self.flush()
         return None
 
+    async def wait_for_mcp_browse(
+        self, servers: list, installed_names: set[str], pre_filter_tag: str
+    ) -> list | None:
+        self.append_system(
+            "Interactive MCP browsing not supported in channels. Use /mcp install <name> instead."
+        )
+        await self.flush()
+        return None
+
+    async def wait_for_model_pick(
+        self,
+        entries: list[tuple[str, str, str]],
+        current_model: str | None,
+        current_provider: str | None,
+    ) -> tuple[str, str] | None:
+        self.append_system(
+            "Interactive model picker not supported in channels. Use /model <name> [provider] [--save]."
+        )
+        await self.flush()
+        return None
+
     def clear_chat(self) -> None:
         self.append_system("Clear chat not supported in channels.")
 
@@ -173,6 +194,9 @@ class ChannelCommandUI(CommandUI):
 
     def force_quit(self) -> None:
         self.request_quit()
+
+    def update_status_after_model_change(self, model_name: str, provider: str) -> None:
+        return None
 
     def start_new_session(self) -> None:
         if self.start_new_session_callback:

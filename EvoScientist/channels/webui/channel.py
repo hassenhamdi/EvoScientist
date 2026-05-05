@@ -35,6 +35,7 @@ from ...runtime.native_ui import (
     create_workspace_archive,
     get_channels_overview,
     get_mcp_overview,
+    get_models_overview,
     get_skills_overview,
     get_workspace_tree,
     install_mcp_servers,
@@ -42,6 +43,8 @@ from ...runtime.native_ui import (
     read_workspace_file_preview,
     remove_mcp,
     schedule_shutdown,
+    set_provider_api_key,
+    set_provider_base_url,
     start_channels,
     stop_channels,
     uninstall_skill,
@@ -500,6 +503,26 @@ class WebUIChannel(Channel, WebhookMixin):
                 "POST",
                 self._route("/ui/skills/uninstall"),
                 self._handle_ui_skills_uninstall,
+            ),
+            ("OPTIONS", self._route("/ui/models"), self._handle_options),
+            ("GET", self._route("/ui/models"), self._handle_ui_models),
+            ("OPTIONS", self._route("/ui/models/switch"), self._handle_options),
+            (
+                "POST",
+                self._route("/ui/models/switch"),
+                self._handle_ui_models_switch,
+            ),
+            ("OPTIONS", self._route("/ui/providers/key"), self._handle_options),
+            (
+                "POST",
+                self._route("/ui/providers/key"),
+                self._handle_ui_provider_key,
+            ),
+            ("OPTIONS", self._route("/ui/providers/base-url"), self._handle_options),
+            (
+                "POST",
+                self._route("/ui/providers/base-url"),
+                self._handle_ui_provider_base_url,
             ),
             ("OPTIONS", self._route("/ui/mcp"), self._handle_options),
             ("GET", self._route("/ui/mcp"), self._handle_ui_mcp),
@@ -1331,7 +1354,21 @@ class WebUIChannel(Channel, WebhookMixin):
         try:
             from ...cli import channel as cli_channel
 
+            runtime = self._resolve_command_runtime()
+            if runtime is not None and getattr(runtime, "agent", None) is not None:
+                return runtime.agent
             return getattr(cli_channel, "_cli_agent", None)
+        except Exception:
+            return None
+
+    def _resolve_command_runtime(self) -> Any:
+        try:
+            from ...cli import channel as cli_channel
+
+            getter = getattr(cli_channel, "_get_channel_runtime", None)
+            if callable(getter):
+                return getter()
+            return getattr(cli_channel, "_cli_channel_runtime", None)
         except Exception:
             return None
 
@@ -1455,6 +1492,7 @@ class WebUIChannel(Channel, WebhookMixin):
             thread_id=thread_id,
             agent=self._resolve_command_agent(),
             workspace_dir=workspace_dir,
+            channel_runtime=self._resolve_command_runtime(),
         )
         result_payload = result.to_dict()
         result_payload["runtimeState"] = self._runtime.snapshot(
@@ -1560,6 +1598,173 @@ class WebUIChannel(Channel, WebhookMixin):
 
         result = await uninstall_skill(str(payload.get("name", "") or ""))
         status = 200 if result.get("ok", False) else 400
+        return web.json_response(
+            result,
+            status=status,
+            headers=self._cors_headers(request),
+        )
+
+    async def _handle_ui_models(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        payload = await get_models_overview()
+        return web.json_response(payload, headers=self._cors_headers(request))
+
+    async def _handle_ui_models_switch(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": "invalid json"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "payload must be an object"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        thread_id = self._extract_thread_id(request, payload)
+        if not thread_id:
+            return web.json_response(
+                {"error": "threadId is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        model_name = str(payload.get("modelName", "") or "").strip()
+        provider = str(payload.get("provider", "") or "").strip()
+        if not model_name:
+            return web.json_response(
+                {"error": "modelName is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        args = [model_name]
+        if provider:
+            args.append(provider)
+        if bool(payload.get("save", False)):
+            args.append("--save")
+        command_line = " ".join(["/model", *[shlex.quote(arg) for arg in args]])
+
+        workspace_dir = await self._resolve_command_workspace(thread_id)
+        result = await execute_command_line(
+            command_line,
+            thread_id=thread_id,
+            agent=self._resolve_command_agent(),
+            workspace_dir=workspace_dir,
+            channel_runtime=self._resolve_command_runtime(),
+        )
+        result_payload = result.to_dict()
+        result_payload["models"] = await get_models_overview()
+        result_payload["runtimeState"] = self._runtime.snapshot(
+            result.resolved_thread_id
+        )
+        status = 200 if result.executed else 404
+        if not result.executed:
+            result_payload["ok"] = False
+            result_payload["error"] = f"unknown command: {command_line}"
+
+        return web.json_response(
+            result_payload,
+            status=status,
+            headers=self._cors_headers(request),
+        )
+
+    async def _handle_ui_provider_key(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": "invalid json"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "payload must be an object"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        result = await set_provider_api_key(
+            str(payload.get("provider", "") or ""),
+            str(payload.get("apiKey", "") or ""),
+        )
+        status = 200 if result.get("ok", False) else 400
+        if result.get("ok", False):
+            result["models"] = await get_models_overview()
+
+        return web.json_response(
+            result,
+            status=status,
+            headers=self._cors_headers(request),
+        )
+
+    async def _handle_ui_provider_base_url(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": "invalid json"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "payload must be an object"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        result = await set_provider_base_url(
+            str(payload.get("provider", "") or ""),
+            str(payload.get("baseUrl", "") or ""),
+        )
+        status = 200 if result.get("ok", False) else 400
+        if result.get("ok", False):
+            result["models"] = await get_models_overview()
+
         return web.json_response(
             result,
             status=status,

@@ -34,11 +34,13 @@ from .agent import (
 from .channel import (
     ChannelMessage,
     _channel_message_cancel_scope,
+    _channel_request_state,
     _channels_stop,
     _claim_or_complete_channel_request,
     _complete_channel_request,
     _message_queue,
     _set_channel_response,
+    _set_channel_runtime,
     _start_channels_bus_mode,
     channel_ask_user_prompt,
     channel_hitl_prompt,
@@ -51,6 +53,7 @@ from .mcp_ui import (
     _mcp_remove_server,
     _show_mcp_config,
 )
+from .tui_runtime import run_streaming
 
 # =============================================================================
 # Onboard command
@@ -652,7 +655,9 @@ def _webui_base_from_config(config: Any) -> str:
 def _serve_process_message(
     msg: ChannelMessage,
     *,
-    agent_holder: dict[str, Any],
+    agent_holder: dict[str, Any] | None = None,
+    agent: Any = None,
+    thread_id: str | None = None,
     model: str | None,
     workspace_dir: str,
     show_thinking: bool,
@@ -677,10 +682,23 @@ def _serve_process_message(
     import asyncio
 
     from .channel import _bus_loop
-    from .tui_runtime import run_streaming
 
-    if not _claim_or_complete_channel_request(msg):
+    request_was_registered = _channel_request_state(msg.msg_id) is not None
+    if request_was_registered and not _claim_or_complete_channel_request(msg):
         return
+
+    if agent_holder is None:
+        agent_holder = {
+            "agent": agent,
+            "thread_id": thread_id or "",
+            "workspace_dir": workspace_dir,
+        }
+
+    if (
+        channel_runtime is not None
+        and getattr(channel_runtime, "agent", None) is not None
+    ):
+        agent_holder["agent"] = channel_runtime.agent
 
     runtime_workspace = (
         str((msg.metadata or {}).get("workspace_dir", "")).strip()
@@ -851,7 +869,8 @@ def _serve_process_message(
         _set_channel_response(msg.msg_id, response)
         console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
     finally:
-        _complete_channel_request(msg.msg_id)
+        if request_was_registered:
+            _complete_channel_request(msg.msg_id)
 
 
 # =============================================================================
@@ -1060,6 +1079,7 @@ def serve(
         tid,
         send_thinking=effective_channel_thinking,
     )
+    _set_channel_runtime(channel_runtime)
     console.print("[green]Serve mode started (bus mode).[/green]")
 
     console.print(f"[dim]Thread: {tid}[/dim]")

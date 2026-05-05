@@ -361,6 +361,314 @@ async def uninstall_skill(name: str) -> dict[str, Any]:
     }
 
 
+_PROVIDER_CREDENTIALS: dict[str, dict[str, Any]] = {
+    "anthropic": {
+        "displayName": "Anthropic",
+        "apiKeyField": "anthropic_api_key",
+        "envVar": "ANTHROPIC_API_KEY",
+        "authModeField": "anthropic_auth_mode",
+    },
+    "openai": {
+        "displayName": "OpenAI",
+        "apiKeyField": "openai_api_key",
+        "envVar": "OPENAI_API_KEY",
+        "authModeField": "openai_auth_mode",
+    },
+    "nvidia": {
+        "displayName": "NVIDIA",
+        "apiKeyField": "nvidia_api_key",
+        "envVar": "NVIDIA_API_KEY",
+    },
+    "google-genai": {
+        "displayName": "Google GenAI",
+        "apiKeyField": "google_api_key",
+        "envVar": "GOOGLE_API_KEY",
+    },
+    "minimax": {
+        "displayName": "MiniMax",
+        "apiKeyField": "minimax_api_key",
+        "envVar": "MINIMAX_API_KEY",
+    },
+    "siliconflow": {
+        "displayName": "SiliconFlow",
+        "apiKeyField": "siliconflow_api_key",
+        "envVar": "SILICONFLOW_API_KEY",
+    },
+    "openrouter": {
+        "displayName": "OpenRouter",
+        "apiKeyField": "openrouter_api_key",
+        "envVar": "OPENROUTER_API_KEY",
+    },
+    "deepseek": {
+        "displayName": "DeepSeek",
+        "apiKeyField": "deepseek_api_key",
+        "envVar": "DEEPSEEK_API_KEY",
+    },
+    "zhipu": {
+        "displayName": "ZhipuAI",
+        "apiKeyField": "zhipu_api_key",
+        "envVar": "ZHIPU_API_KEY",
+    },
+    "zhipu-code": {
+        "displayName": "ZhipuAI CodePlan",
+        "apiKeyField": "zhipu_api_key",
+        "envVar": "ZHIPU_API_KEY",
+    },
+    "volcengine": {
+        "displayName": "Volcengine",
+        "apiKeyField": "volcengine_api_key",
+        "envVar": "VOLCENGINE_API_KEY",
+    },
+    "dashscope": {
+        "displayName": "DashScope",
+        "apiKeyField": "dashscope_api_key",
+        "envVar": "DASHSCOPE_API_KEY",
+    },
+    "moonshot": {
+        "displayName": "Moonshot",
+        "apiKeyField": "moonshot_api_key",
+        "envVar": "MOONSHOT_API_KEY",
+    },
+    "kimi-coding": {
+        "displayName": "Kimi Coding",
+        "apiKeyField": "kimi_api_key",
+        "envVar": "KIMI_API_KEY",
+    },
+    "custom-openai": {
+        "displayName": "OpenAI-compatible",
+        "apiKeyField": "custom_openai_api_key",
+        "envVar": "CUSTOM_OPENAI_API_KEY",
+        "baseUrlField": "custom_openai_base_url",
+        "baseUrlEnvVar": "CUSTOM_OPENAI_BASE_URL",
+    },
+    "custom-anthropic": {
+        "displayName": "Custom Anthropic",
+        "apiKeyField": "custom_anthropic_api_key",
+        "envVar": "CUSTOM_ANTHROPIC_API_KEY",
+        "baseUrlField": "custom_anthropic_base_url",
+        "baseUrlEnvVar": "CUSTOM_ANTHROPIC_BASE_URL",
+    },
+    "ollama": {
+        "displayName": "Ollama",
+        "baseUrlField": "ollama_base_url",
+        "baseUrlEnvVar": "OLLAMA_BASE_URL",
+        "needsApiKey": False,
+    },
+}
+
+
+def _provider_auth_info(config: Any, provider: str) -> dict[str, Any]:
+    info = _PROVIDER_CREDENTIALS.get(provider, {})
+    display_name = str(info.get("displayName", "") or provider)
+    needs_api_key = bool(info.get("needsApiKey", True))
+    api_key_field = str(info.get("apiKeyField", "") or "")
+    base_url_field = str(info.get("baseUrlField", "") or "")
+    env_var = str(info.get("envVar", "") or "")
+    base_url_env_var = str(info.get("baseUrlEnvVar", "") or "")
+    auth_mode_field = str(info.get("authModeField", "") or "")
+    auth_mode = (
+        str(getattr(config, auth_mode_field, "") or "") if auth_mode_field else ""
+    )
+
+    config_key_present = bool(api_key_field and getattr(config, api_key_field, ""))
+    env_key_present = bool(needs_api_key and env_var and os.environ.get(env_var, ""))
+    has_api_key = config_key_present or env_key_present
+
+    config_base_url = (
+        str(getattr(config, base_url_field, "") or "").strip() if base_url_field else ""
+    )
+    env_base_url = (
+        str(os.environ.get(base_url_env_var, "") or "").strip()
+        if base_url_env_var
+        else ""
+    )
+    base_url = config_base_url or env_base_url
+    base_url_present = bool(base_url)
+
+    if config_key_present:
+        key_source = "config"
+    elif env_key_present and needs_api_key:
+        key_source = "env"
+    elif auth_mode == "oauth":
+        key_source = "oauth"
+    elif base_url_present:
+        key_source = "base_url"
+    else:
+        key_source = "none"
+
+    return {
+        "displayName": display_name,
+        "needsApiKey": needs_api_key,
+        "hasApiKey": has_api_key,
+        "hasCredential": has_api_key or auth_mode == "oauth" or base_url_present,
+        "keySource": key_source,
+        "authMode": auth_mode,
+        "apiKeyEnvVar": env_var if needs_api_key else "",
+        "baseUrlEnvVar": base_url_env_var,
+        "baseUrl": base_url,
+        "supportsBaseUrlUpdate": bool(base_url_field and base_url_env_var),
+        "supportsApiKeyUpdate": bool(api_key_field and env_var),
+    }
+
+
+async def set_provider_api_key(provider: str, api_key: str) -> dict[str, Any]:
+    normalized_provider = provider.strip()
+    normalized_key = api_key.strip()
+    if not normalized_provider:
+        return {"ok": False, "error": "provider is required"}
+    if not normalized_key:
+        return {"ok": False, "error": "apiKey is required"}
+
+    info = _PROVIDER_CREDENTIALS.get(normalized_provider)
+    if not info:
+        return {"ok": False, "error": f"unknown provider: {normalized_provider}"}
+
+    api_key_field = str(info.get("apiKeyField", "") or "")
+    env_var = str(info.get("envVar", "") or "")
+    if not api_key_field or not env_var:
+        return {
+            "ok": False,
+            "error": f"{normalized_provider} does not use an API key",
+        }
+
+    from ..config import apply_config_to_env, load_config, set_config_value
+    from ..EvoScientist import _ensure_config
+
+    ok = await asyncio.to_thread(set_config_value, api_key_field, normalized_key)
+    if not ok:
+        return {"ok": False, "error": f"failed to update {normalized_provider}"}
+
+    os.environ[env_var] = normalized_key
+    config = load_config()
+    _ensure_config(config)
+    apply_config_to_env(config)
+
+    return {
+        "ok": True,
+        "provider": normalized_provider,
+        "auth": _provider_auth_info(config, normalized_provider),
+    }
+
+
+async def set_provider_base_url(provider: str, base_url: str) -> dict[str, Any]:
+    normalized_provider = provider.strip()
+    normalized_base_url = base_url.strip().rstrip("/")
+    if not normalized_provider:
+        return {"ok": False, "error": "provider is required"}
+    if not normalized_base_url:
+        return {"ok": False, "error": "baseUrl is required"}
+
+    info = _PROVIDER_CREDENTIALS.get(normalized_provider)
+    if not info:
+        return {"ok": False, "error": f"unknown provider: {normalized_provider}"}
+
+    base_url_field = str(info.get("baseUrlField", "") or "")
+    base_url_env_var = str(info.get("baseUrlEnvVar", "") or "")
+    if not base_url_field or not base_url_env_var:
+        return {
+            "ok": False,
+            "error": f"{normalized_provider} does not support a base URL",
+        }
+
+    from ..config import apply_config_to_env, load_config, set_config_value
+    from ..EvoScientist import _ensure_config
+
+    ok = await asyncio.to_thread(
+        set_config_value,
+        base_url_field,
+        normalized_base_url,
+    )
+    if not ok:
+        return {"ok": False, "error": f"failed to update {normalized_provider}"}
+
+    os.environ[base_url_env_var] = normalized_base_url
+    config = load_config()
+    _ensure_config(config)
+    apply_config_to_env(config)
+
+    return {
+        "ok": True,
+        "provider": normalized_provider,
+        "auth": _provider_auth_info(config, normalized_provider),
+    }
+
+
+async def get_models_overview() -> dict[str, Any]:
+    from ..EvoScientist import _ensure_config
+    from ..llm.models import list_models_by_provider
+
+    config = _ensure_config()
+    current_model = str(getattr(config, "model", "") or "")
+    current_provider = str(getattr(config, "provider", "") or "")
+
+    providers: dict[str, list[dict[str, Any]]] = {}
+    for name, model_id, provider in list_models_by_provider():
+        provider_name = str(provider)
+        providers.setdefault(provider_name, []).append(
+            {
+                "name": str(name),
+                "modelId": str(model_id),
+                "provider": provider_name,
+                "current": name == current_model and provider_name == current_provider,
+            }
+        )
+
+    ollama_base_url = str(getattr(config, "ollama_base_url", "") or "").strip()
+    ollama_error: str | None = None
+    ollama_detected: list[str] = []
+    if ollama_base_url:
+        try:
+            from ..llm.ollama_discovery import discover_ollama_models
+
+            ollama_detected = await discover_ollama_models(
+                ollama_base_url,
+                timeout=1.5,
+            )
+        except Exception as exc:
+            ollama_error = str(exc)
+
+    ollama_models = providers.setdefault("ollama", [])
+    existing = {str(model.get("name", "")) for model in ollama_models}
+    for name in ollama_detected:
+        if name in existing:
+            continue
+        ollama_models.append(
+            {
+                "name": name,
+                "modelId": name,
+                "provider": "ollama",
+                "current": name == current_model and current_provider == "ollama",
+                "detected": True,
+            }
+        )
+        existing.add(name)
+
+    provider_payload = [
+        {
+            "provider": provider,
+            **_provider_auth_info(config, provider),
+            "models": sorted(
+                models,
+                key=lambda item: str(item.get("name", "")).lower(),
+            ),
+        }
+        for provider, models in sorted(providers.items(), key=lambda item: item[0])
+    ]
+
+    return {
+        "current": {
+            "model": current_model,
+            "provider": current_provider,
+        },
+        "providers": provider_payload,
+        "ollama": {
+            "baseUrl": ollama_base_url,
+            "detected": ollama_detected,
+            "error": ollama_error,
+        },
+    }
+
+
 async def get_mcp_overview(
     *,
     tag: str = "",

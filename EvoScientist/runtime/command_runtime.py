@@ -14,10 +14,13 @@ from ..commands.manager import manager as command_manager
 _COMMANDS_REGISTERED = False
 
 _NATIVE_ACTION_BY_COMMAND = {
+    "/help": "show_help",
     "/new": "new_thread",
     "/resume": "switch_thread",
+    "/delete": "delete_thread",
     "/clear": "clear_thread",
     "/threads": "show_threads",
+    "/model": "switch_model",
     "/skills": "show_skills",
     "/evoskills": "browse_skills",
     "/install-skill": "install_skill",
@@ -161,6 +164,18 @@ class RecordingCommandUI(CommandUI):
         )
         return None
 
+    async def wait_for_model_pick(
+        self,
+        entries: list[tuple[str, str, str]],
+        current_model: str | None,
+        current_provider: str | None,
+    ) -> tuple[str, str] | None:
+        self.append_system(
+            "Interactive model picker unavailable here. Use /model <name> [provider] [--save].",
+            style="yellow",
+        )
+        return None
+
     def clear_chat(self) -> None:
         self.actions.append({"type": "clear_chat"})
 
@@ -199,6 +214,15 @@ class RecordingCommandUI(CommandUI):
     def update_status_after_compact(self, tokens_after: int) -> None:
         self.actions.append({"type": "compact_status", "tokensAfter": tokens_after})
 
+    def update_status_after_model_change(self, model_name: str, provider: str) -> None:
+        self.actions.append(
+            {
+                "type": "model_status",
+                "model": model_name,
+                "provider": provider,
+            }
+        )
+
 
 def build_command_catalog() -> list[dict[str, Any]]:
     _ensure_commands_registered()
@@ -233,6 +257,7 @@ async def execute_command_line(
     agent: Any,
     workspace_dir: str | None,
     checkpointer: Any = None,
+    channel_runtime: Any = None,
     input_tokens_hint: int | None = None,
 ) -> CommandExecutionResult:
     _ensure_commands_registered()
@@ -244,6 +269,7 @@ async def execute_command_line(
         ui=ui,
         workspace_dir=workspace_dir,
         checkpointer=checkpointer,
+        channel_runtime=channel_runtime,
         input_tokens_hint=input_tokens_hint,
     )
     executed = await command_manager.execute(command_line, ctx)
