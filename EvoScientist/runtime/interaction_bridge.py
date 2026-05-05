@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .thread_registry import ThreadRuntimeRegistry, get_thread_runtime_registry
+
+_RUNTIME_APPLIED_METADATA_KEY = "_evosci_runtime_applied"
+
+
+def _runtime_applied_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    next_metadata = dict(metadata)
+    next_metadata[_RUNTIME_APPLIED_METADATA_KEY] = True
+    return next_metadata
 
 
 def _format_todo_list(todos: list[dict[str, Any]]) -> str:
@@ -22,6 +31,7 @@ def _format_todo_list(todos: list[dict[str, Any]]) -> str:
 
 def _approval_payload(action_requests: list[dict[str, Any]]) -> dict[str, Any]:
     return {
+        "id": f"approval_{uuid.uuid4().hex}",
         "kind": "tool_approval",
         "title": "Approval Required",
         "options": [
@@ -55,6 +65,7 @@ def _ask_user_payload(ask_user_data: dict[str, Any]) -> dict[str, Any] | None:
     q_type = str(first.get("type", "text") or "text")
     choices = first.get("choices", [])
     return {
+        "id": f"ask_user_{uuid.uuid4().hex}",
         "title": (
             "Quick check-in from EvoScientist"
             if len(questions) == 1
@@ -101,6 +112,7 @@ def mark_run_finished(
     runtime_registry = registry or get_thread_runtime_registry()
     runtime_registry.clear_cancel_request(thread_id)
     runtime_registry.set_status(thread_id, status=None, is_running=False)
+    runtime_registry.clear_live_subagents(thread_id)
     runtime_registry.set_prompt(thread_id, approval=None, ask_user=None)
 
 
@@ -125,6 +137,7 @@ def build_runtime_bridge(
     meta = dict(metadata or {})
     if "chat_id" not in meta:
         meta["chat_id"] = thread_id
+    applied_meta = _runtime_applied_metadata(meta)
 
     def _send_to_channel(coro: Any, label: str, timeout: int = 15) -> None:
         if send_async is None:
@@ -140,7 +153,7 @@ def build_runtime_bridge(
                 channel.send_thinking_message_nowait(
                     sender=thread_id,
                     thinking=thinking,
-                    metadata=meta,
+                    metadata=applied_meta,
                 )
                 return
             if hasattr(channel, "send_thinking_message"):
@@ -148,7 +161,7 @@ def build_runtime_bridge(
                     channel.send_thinking_message(
                         sender=thread_id,
                         thinking=thinking,
-                        metadata=meta,
+                        metadata=applied_meta,
                     ),
                     "Thinking",
                 )
@@ -163,7 +176,7 @@ def build_runtime_bridge(
                 channel.send_todo_message(
                     sender=thread_id,
                     content=content,
-                    metadata=meta,
+                    metadata=applied_meta,
                 ),
                 "Todo",
             )
@@ -190,7 +203,7 @@ def build_runtime_bridge(
             channel.send_stream_state_nowait(
                 sender=thread_id,
                 stream_state=stream_state,
-                metadata=meta,
+                metadata=applied_meta,
             )
             return
         if hasattr(channel, "send_stream_state"):
@@ -198,7 +211,7 @@ def build_runtime_bridge(
                 channel.send_stream_state(
                     sender=thread_id,
                     stream_state=stream_state,
-                    metadata=meta,
+                    metadata=applied_meta,
                 ),
                 "StreamState",
             )
@@ -214,7 +227,7 @@ def build_runtime_bridge(
                     sender=thread_id,
                     event_type=event_type,
                     payload=event,
-                    metadata=meta,
+                    metadata=applied_meta,
                 )
                 return
             if hasattr(channel, "send_subagent_event"):
@@ -223,7 +236,7 @@ def build_runtime_bridge(
                         sender=thread_id,
                         event_type=event_type,
                         payload=event,
-                        metadata=meta,
+                        metadata=applied_meta,
                     ),
                     "SubagentEvent",
                 )
@@ -238,7 +251,7 @@ def build_runtime_bridge(
                     sender=thread_id,
                     event_type=event_type,
                     payload=event,
-                    metadata=meta,
+                    metadata=applied_meta,
                 )
                 return
             if hasattr(channel, "send_tool_event"):
@@ -247,7 +260,7 @@ def build_runtime_bridge(
                         sender=thread_id,
                         event_type=event_type,
                         payload=event,
-                        metadata=meta,
+                        metadata=applied_meta,
                     ),
                     "ToolEvent",
                 )

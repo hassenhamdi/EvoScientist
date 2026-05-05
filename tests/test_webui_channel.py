@@ -1,5 +1,7 @@
 import asyncio
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from EvoScientist.channels.bus import MessageBus
@@ -7,7 +9,13 @@ from EvoScientist.channels.bus.events import InboundMessage, OutboundMessage
 from EvoScientist.channels.channel_manager import available_channels
 from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.channels.webui import create_from_config
-from EvoScientist.channels.webui.channel import WebUIChannel, WebUIConfig, _PendingRun
+from EvoScientist.channels.webui.channel import (
+    WebUIChannel,
+    WebUIConfig,
+    _merge_transcripts,
+    _PendingRun,
+)
+from EvoScientist.runtime import build_runtime_bridge, mark_run_finished
 from EvoScientist.runtime.command_runtime import (
     build_command_catalog,
     execute_command_line,
@@ -34,17 +42,48 @@ def test_webui_registered():
     assert "webui" in available_channels()
 
 
+def test_create_channel_lazily_imports_webui_from_fresh_process():
+    code = """
+from types import SimpleNamespace
+from EvoScientist.channels.channel_manager import create_channel
+
+config = SimpleNamespace(
+    webui_bind_host="127.0.0.1",
+    webui_port=8010,
+    webui_api_key="",
+    webui_base_path="/webui",
+)
+channel = create_channel("webui", config)
+print(channel.name)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == "webui"
+
+
 def test_webui_create_from_config():
     config = SimpleNamespace(
+        webui_bind_host="0.0.0.0",
         webui_port=8123,
         webui_api_key="secret",
         webui_base_path="/assistant",
     )
     channel = create_from_config(config)
     assert isinstance(channel, WebUIChannel)
+    assert channel.config.bind_host == "0.0.0.0"
     assert channel.config.webhook_port == 8123
     assert channel.config.api_key == "secret"
     assert channel.config.base_path == "/assistant"
+
+
+def test_webui_config_defaults_to_localhost_bind():
+    channel = WebUIChannel(WebUIConfig())
+    assert channel.config.bind_host == "127.0.0.1"
+    assert channel._get_webhook_host() == "127.0.0.1"
 
 
 def test_webui_apply_commands_is_append_only():
@@ -74,6 +113,48 @@ def test_webui_apply_commands_is_append_only():
     assert [m["id"] for m in updated["messages"][:4]] == ["m1", "m2", "m3", "u2"]
     assert updated["messages"][-1]["role"] == "assistant"
     assert updated["isRunning"] is True
+
+
+def test_webui_merge_transcripts_avoids_duplicate_completed_turn():
+    persisted = [
+        {"id": "p-u1", "role": "user", "content": "old"},
+        {"id": "p-a1", "role": "assistant", "content": "old answer"},
+        {"id": "p-u2", "role": "user", "content": "new prompt"},
+        {"id": "p-a2", "role": "assistant", "content": "final answer"},
+    ]
+    live = [
+        {"id": "l-u1", "role": "user", "content": "old"},
+        # Simulates harmless formatting drift in persisted/live history.
+        {"id": "l-a1", "role": "assistant", "content": "old answer\n"},
+        {"id": "l-u2", "role": "user", "content": "new prompt"},
+        {"id": "l-a2", "role": "assistant", "content": "final answer"},
+    ]
+
+    merged = _merge_transcripts(persisted, live)
+
+    assert [message["content"] for message in merged] == [
+        "old",
+        "old answer\n",
+        "new prompt",
+        "final answer",
+    ]
+
+
+def test_webui_merge_transcripts_preserves_persisted_when_live_is_current_suffix():
+    persisted = [
+        {"id": "p-u1", "role": "user", "content": "old"},
+        {"id": "p-a1", "role": "assistant", "content": "old answer"},
+        {"id": "p-u2", "role": "user", "content": "new prompt"},
+        {"id": "p-a2", "role": "assistant", "content": "final answer"},
+    ]
+    live = [
+        {"id": "l-u2", "role": "user", "content": "new prompt"},
+        {"id": "l-a2", "role": "assistant", "content": "final answer"},
+    ]
+
+    merged = _merge_transcripts(persisted, live)
+
+    assert merged == persisted
 
 
 def test_webui_check_auth():
@@ -258,11 +339,15 @@ def test_webui_send_updates_pending_run():
         assert item1[0] == "ops"
         assert item2 == (
             "ops",
-            [{"type": "set", "path": ["isRunning"], "value": False}],
+            [
+                {"type": "set", "path": ["isRunning"], "value": False},
+                {"type": "set", "path": ["subagents"], "value": []},
+            ],
         )
         assert item3 == ("close", None)
         assert pending.state["messages"][0]["content"] == "hello world"
         assert pending.state["isRunning"] is False
+        assert pending.state["subagents"] == []
 
     _run(_case())
 
@@ -592,3 +677,170 @@ def test_runtime_registry_tracks_backend_owned_messages():
         "assistant_delta",
         "assistant_done",
     ]
+
+
+def test_runtime_registry_timestamps_live_prompts_and_status():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-live-state"
+
+    registry.set_status(thread_id, status="Thinking...", is_running=True)
+    registry.set_prompt(
+        thread_id,
+        approval={
+            "kind": "tool_approval",
+            "title": "Approval Required",
+            "options": [],
+            "actions": [],
+        },
+        ask_user={
+            "title": "Question",
+            "question": "Continue?",
+            "required": True,
+            "type": "text",
+            "choices": [],
+        },
+    )
+
+    state = registry.snapshot(thread_id)
+    assert isinstance(state.get("statusCreatedAt"), str)
+    assert isinstance(state["approval"].get("createdAt"), str)
+    assert isinstance(state["askUser"].get("createdAt"), str)
+
+    registry.set_status(thread_id, status=None, is_running=False)
+    registry.set_prompt(thread_id, approval=None, ask_user=None)
+
+    cleared = registry.snapshot(thread_id)
+    assert cleared["statusCreatedAt"] is None
+    assert cleared["approval"] is None
+    assert cleared["askUser"] is None
+
+
+def test_runtime_registry_persists_ask_user_question_and_answer():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-ask-user-history"
+
+    registry.set_prompt(
+        thread_id,
+        ask_user={
+            "id": "ask-1",
+            "title": "Question 1/1",
+            "question": "Which direction should we take?",
+            "required": True,
+            "type": "text",
+            "choices": [],
+        },
+    )
+    registry.record_ask_user_reply(thread_id, "Use the fast path")
+    registry.set_prompt(thread_id, ask_user=None)
+
+    activity = registry.snapshot(thread_id)["activity"]
+    assert [item["type"] for item in activity] == [
+        "ask_user_prompt",
+        "ask_user_reply",
+    ]
+    assert activity[0]["detail"] == "Which direction should we take?"
+    assert activity[1]["detail"] == "Use the fast path"
+    assert activity[1]["question"] == "Which direction should we take?"
+
+
+def test_runtime_registry_dedupes_queued_and_recorded_ask_user_reply():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-ask-user-dedupe"
+
+    registry.set_prompt(
+        thread_id,
+        ask_user={
+            "id": "ask-2",
+            "title": "Question 1/1",
+            "question": "Proceed?",
+            "required": True,
+            "type": "text",
+            "choices": [],
+        },
+    )
+    registry.submit_ask_user_reply(thread_id, "yes")
+    registry.record_ask_user_reply(thread_id, "yes")
+
+    activity = registry.snapshot(thread_id)["activity"]
+    assert [item["type"] for item in activity] == [
+        "ask_user_prompt",
+        "ask_user_reply",
+    ]
+
+
+def test_webui_channel_skips_duplicate_runtime_subagent_events_from_bridge():
+    registry = ThreadRuntimeRegistry()
+    channel = WebUIChannel(WebUIConfig())
+    channel._runtime = registry
+    thread_id = "thread-subagent-bridge"
+    bridge = build_runtime_bridge(
+        thread_id=thread_id,
+        channel=channel,
+        metadata={"chat_id": thread_id, "thread_id": thread_id},
+        registry=registry,
+    )
+
+    assert bridge.on_raw_stream_event is not None
+    bridge.on_raw_stream_event(
+        {
+            "type": "subagent_tool_call",
+            "subagent": "research-agent",
+            "instance_id": "research-agent:1",
+            "name": "execute",
+            "args": {},
+            "id": "tool-1",
+        }
+    )
+
+    state = registry.snapshot(thread_id)
+    activity = state.get("activity", [])
+    assert len(activity) == 1
+    assert activity[0]["type"] == "subagent_tool_call"
+    assert activity[0]["subagentId"] == "research-agent:1"
+
+
+def test_webui_channel_direct_subagent_events_still_update_runtime():
+    registry = ThreadRuntimeRegistry()
+    channel = WebUIChannel(WebUIConfig())
+    channel._runtime = registry
+    thread_id = "thread-subagent-direct"
+
+    channel.send_subagent_event_nowait(
+        sender=thread_id,
+        event_type="subagent_text",
+        payload={
+            "type": "subagent_text",
+            "subagent": "research-agent",
+            "instance_id": "research-agent:2",
+            "content": "chunk",
+        },
+        metadata={"chat_id": thread_id, "thread_id": thread_id},
+    )
+
+    state = registry.snapshot(thread_id)
+    activity = state.get("activity", [])
+    assert len(activity) == 1
+    assert activity[0]["type"] == "subagent_text"
+    assert activity[0]["subagentId"] == "research-agent:2"
+
+
+def test_mark_run_finished_clears_live_subagents_not_activity():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-finish-live-subagents"
+    registry.begin_run(thread_id)
+    registry.apply_subagent_event(
+        thread_id,
+        "subagent_start",
+        {
+            "type": "subagent_start",
+            "name": "research-agent",
+            "description": "research",
+        },
+    )
+
+    mark_run_finished(thread_id, registry=registry)
+
+    state = registry.snapshot(thread_id)
+    assert state["isRunning"] is False
+    assert state["subagents"] == []
+    assert [item["type"] for item in state["activity"]] == ["subagent_start"]

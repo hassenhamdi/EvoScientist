@@ -54,10 +54,25 @@ from ..mixins import WebhookMixin
 
 logger = logging.getLogger(__name__)
 _MAX_TOOL_RESULT_CHARS = 8000
+_RUNTIME_APPLIED_METADATA_KEY = "_evosci_runtime_applied"
 
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _with_created_at(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(payload)
+    normalized.setdefault("createdAt", _utc_now_iso())
+    return normalized
+
+
+def _runtime_already_applied(metadata: dict | None) -> bool:
+    return bool((metadata or {}).get(_RUNTIME_APPLIED_METADATA_KEY))
+
+
+def _subagent_id_from_payload(payload: dict[str, Any], fallback: str) -> str:
+    return str(payload.get("instance_id") or fallback)
 
 
 def _json_dumps(value: Any) -> str:
@@ -296,6 +311,40 @@ def _transcript_suffix_matches(
     )
 
 
+def _message_sequence_matches(
+    left: list[dict[str, Any]],
+    right: list[dict[str, Any]],
+) -> bool:
+    if len(left) != len(right):
+        return False
+    return all(
+        _message_content_matches(left_message, right_message)
+        for left_message, right_message in zip(left, right, strict=True)
+    )
+
+
+def _longest_transcript_overlap(
+    left: list[dict[str, Any]],
+    right: list[dict[str, Any]],
+) -> int:
+    """Return largest suffix(left) == prefix(right) overlap by role/content."""
+    for size in range(min(len(left), len(right)), 0, -1):
+        if _message_sequence_matches(left[-size:], right[:size]):
+            return size
+    return 0
+
+
+def _common_transcript_suffix(
+    left: list[dict[str, Any]],
+    right: list[dict[str, Any]],
+) -> int:
+    """Return largest common tail length by role/content."""
+    for size in range(min(len(left), len(right)), 0, -1):
+        if _message_sequence_matches(left[-size:], right[-size:]):
+            return size
+    return 0
+
+
 def _merge_transcripts(
     persisted: list[dict[str, Any]],
     live: list[dict[str, Any]],
@@ -309,11 +358,27 @@ def _merge_transcripts(
         return copy.deepcopy(live)
     if _transcript_suffix_matches(persisted, live):
         return copy.deepcopy(persisted)
+    persisted_live_overlap = _longest_transcript_overlap(persisted, live)
+    if persisted_live_overlap:
+        return [
+            *copy.deepcopy(persisted),
+            *copy.deepcopy(live[persisted_live_overlap:]),
+        ]
+    live_persisted_overlap = _longest_transcript_overlap(live, persisted)
+    if live_persisted_overlap:
+        return [
+            *copy.deepcopy(live),
+            *copy.deepcopy(persisted[live_persisted_overlap:]),
+        ]
+    common_suffix = _common_transcript_suffix(persisted, live)
+    if common_suffix >= 2:
+        return copy.deepcopy(live if len(live) >= len(persisted) else persisted)
     return [*copy.deepcopy(persisted), *copy.deepcopy(live)]
 
 
 @dataclass
 class WebUIConfig(BaseChannelConfig):
+    bind_host: str = "127.0.0.1"
     webhook_port: int = 8010
     base_path: str = "/webui"
     api_key: str = ""
@@ -403,6 +468,9 @@ class WebUIChannel(Channel, WebhookMixin):
 
     def _get_webhook_port(self) -> int:
         return self.config.webhook_port
+
+    def _get_webhook_host(self) -> str:
+        return (self.config.bind_host or "127.0.0.1").strip() or "127.0.0.1"
 
     def _route(self, suffix: str) -> str:
         base = self.config.base_path.rstrip("/") or "/webui"
@@ -518,7 +586,8 @@ class WebUIChannel(Channel, WebhookMixin):
             pass
 
         logger.info(
-            "Web UI channel started on port %s at %s/assistant",
+            "Web UI channel started on %s:%s at %s/assistant",
+            self._get_webhook_host(),
             self.config.webhook_port,
             self.config.base_path.rstrip("/") or "/webui",
         )
@@ -568,12 +637,20 @@ class WebUIChannel(Channel, WebhookMixin):
     async def send(self, message) -> bool:
         ok = await super().send(message)
         self._runtime.set_status(message.chat_id, status=None, is_running=False)
+        self._runtime.clear_live_subagents(message.chat_id)
         self._runtime.set_prompt(message.chat_id, approval=None, ask_user=None)
         pending = await self._get_pending_run(message.chat_id)
         if pending is not None:
             pending.state["isRunning"] = False
+            pending.state["subagents"] = []
             await pending.queue.put(
-                ("ops", [{"type": "set", "path": ["isRunning"], "value": False}])
+                (
+                    "ops",
+                    [
+                        {"type": "set", "path": ["isRunning"], "value": False},
+                        {"type": "set", "path": ["subagents"], "value": []},
+                    ],
+                )
             )
             await pending.queue.put(("close", None))
         return ok
@@ -585,7 +662,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> None:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.set_status(thread_id, status=thinking, is_running=True)
+        if not _runtime_already_applied(metadata):
+            self._runtime.set_status(thread_id, status=thinking, is_running=True)
         pending = await self._get_pending_run(thread_id)
         if pending is None or not self.send_thinking:
             return
@@ -601,7 +679,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> None:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.set_status(thread_id, status=content, is_running=True)
+        if not _runtime_already_applied(metadata):
+            self._runtime.set_status(thread_id, status=content, is_running=True)
         pending = await self._get_pending_run(thread_id)
         if pending is None:
             return
@@ -618,7 +697,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> bool:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.apply_subagent_event(thread_id, event_type, payload)
+        if not _runtime_already_applied(metadata):
+            self._runtime.apply_subagent_event(thread_id, event_type, payload)
 
         def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
             return self._apply_subagent_event(pending, event_type, payload)
@@ -632,8 +712,8 @@ class WebUIChannel(Channel, WebhookMixin):
         payload: dict[str, Any],
     ) -> list[dict[str, Any]]:
         raw_name = payload.get("subagent") or payload.get("name") or "sub-agent"
-        subagent_id = str(payload.get("instance_id") or raw_name)
         subagent_name = str(raw_name)
+        subagent_id = _subagent_id_from_payload(payload, subagent_name)
         activity_entry: dict[str, Any] | None = None
 
         if event_type == "subagent_start":
@@ -648,6 +728,7 @@ class WebUIChannel(Channel, WebhookMixin):
             activity_entry = {
                 "id": f"activity_{uuid.uuid4().hex}",
                 "type": "subagent_start",
+                "subagentId": subagent_id,
                 "agent": subagent_name,
                 "title": f"Started {subagent_name}",
                 "detail": description,
@@ -665,6 +746,7 @@ class WebUIChannel(Channel, WebhookMixin):
             activity_entry = {
                 "id": f"activity_{uuid.uuid4().hex}",
                 "type": "subagent_tool_call",
+                "subagentId": subagent_id,
                 "agent": subagent_name,
                 "title": f"{subagent_name} called {tool_name}",
                 "detail": "",
@@ -684,6 +766,7 @@ class WebUIChannel(Channel, WebhookMixin):
             activity_entry = {
                 "id": f"activity_{uuid.uuid4().hex}",
                 "type": "subagent_tool_result",
+                "subagentId": subagent_id,
                 "agent": subagent_name,
                 "title": f"{subagent_name} finished {tool_name}",
                 "detail": "",
@@ -701,6 +784,7 @@ class WebUIChannel(Channel, WebhookMixin):
             activity_entry = {
                 "id": f"activity_{uuid.uuid4().hex}",
                 "type": "subagent_end",
+                "subagentId": subagent_id,
                 "agent": subagent_name,
                 "title": f"Completed {subagent_name}",
                 "detail": "",
@@ -718,6 +802,7 @@ class WebUIChannel(Channel, WebhookMixin):
             activity_entry = {
                 "id": f"activity_{uuid.uuid4().hex}",
                 "type": "subagent_text",
+                "subagentId": subagent_id,
                 "agent": subagent_name,
                 "title": subagent_name,
                 "detail": content,
@@ -810,7 +895,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> None:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.apply_subagent_event(thread_id, event_type, payload)
+        if not _runtime_already_applied(metadata):
+            self._runtime.apply_subagent_event(thread_id, event_type, payload)
         pending = await self._get_pending_run(thread_id)
         if pending is None:
             return
@@ -827,7 +913,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> bool:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.apply_tool_event(thread_id, event_type, payload)
+        if not _runtime_already_applied(metadata):
+            self._runtime.apply_tool_event(thread_id, event_type, payload)
 
         def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
             return self._apply_tool_event(pending, event_type, payload)
@@ -842,7 +929,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> None:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.apply_tool_event(thread_id, event_type, payload)
+        if not _runtime_already_applied(metadata):
+            self._runtime.apply_tool_event(thread_id, event_type, payload)
         pending = await self._get_pending_run(thread_id)
         if pending is None:
             return
@@ -858,7 +946,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> None:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.update_subagents_from_stream_state(thread_id, stream_state)
+        if not _runtime_already_applied(metadata):
+            self._runtime.update_subagents_from_stream_state(thread_id, stream_state)
         pending = await self._get_pending_run(thread_id)
         if pending is None:
             return
@@ -1923,9 +2012,11 @@ class WebUIChannel(Channel, WebhookMixin):
 
         pending = await self._get_pending_run(thread_id)
         if pending is not None:
+            status_created_at = _utc_now_iso()
             pending.state["approval"] = None
             pending.state["askUser"] = None
             pending.state["status"] = "Stopping..."
+            pending.state["statusCreatedAt"] = status_created_at
             pending.state["isRunning"] = True
             await pending.queue.put(
                 (
@@ -1934,6 +2025,11 @@ class WebUIChannel(Channel, WebhookMixin):
                         {"type": "set", "path": ["approval"], "value": None},
                         {"type": "set", "path": ["askUser"], "value": None},
                         {"type": "set", "path": ["status"], "value": "Stopping..."},
+                        {
+                            "type": "set",
+                            "path": ["statusCreatedAt"],
+                            "value": status_created_at,
+                        },
                         {"type": "set", "path": ["isRunning"], "value": True},
                     ],
                 )
@@ -1964,6 +2060,8 @@ class WebUIChannel(Channel, WebhookMixin):
         thread_id: str,
         approval: dict[str, Any] | None,
     ) -> bool:
+        if isinstance(approval, dict):
+            approval = _with_created_at(approval)
         self._runtime.set_prompt(thread_id, approval=approval)
 
         def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
@@ -1977,6 +2075,8 @@ class WebUIChannel(Channel, WebhookMixin):
         thread_id: str,
         ask_user: dict[str, Any] | None,
     ) -> bool:
+        if isinstance(ask_user, dict):
+            ask_user = _with_created_at(ask_user)
         self._runtime.set_prompt(thread_id, ask_user=ask_user)
 
         def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
@@ -1999,6 +2099,7 @@ class WebUIChannel(Channel, WebhookMixin):
             self._approval_waiters[thread_id] = waiter
 
         approval_payload = {
+            "id": f"approval_{uuid.uuid4().hex}",
             "kind": "tool_approval",
             "title": "Approval Required",
             "options": [
@@ -2077,6 +2178,7 @@ class WebUIChannel(Channel, WebhookMixin):
                 )
             waiter.decision = decision
             waiter.event.set()
+        self._set_approval_state_nowait(thread_id, None)
 
         return web.json_response({"ok": True}, headers=self._cors_headers(request))
 
@@ -2101,6 +2203,7 @@ class WebUIChannel(Channel, WebhookMixin):
             q_type = str(question.get("type", "text") or "text")
             choices = question.get("choices", [])
             ask_user_payload = {
+                "id": f"ask_user_{uuid.uuid4().hex}",
                 "title": (
                     "Quick check-in from EvoScientist"
                     if total == 1
@@ -2172,6 +2275,8 @@ class WebUIChannel(Channel, WebhookMixin):
                 )
             waiter.reply = reply
             waiter.event.set()
+        self._runtime.record_ask_user_reply(thread_id, reply)
+        self._set_ask_user_state_nowait(thread_id, None)
 
         return web.json_response({"ok": True}, headers=self._cors_headers(request))
 
@@ -2199,6 +2304,7 @@ class WebUIChannel(Channel, WebhookMixin):
         if not isinstance(state.get("askUser"), dict | type(None)):
             state["askUser"] = None
         state.setdefault("status", None)
+        state.setdefault("statusCreatedAt", None)
         state.setdefault("isRunning", False)
         state.setdefault("approval", None)
         state.setdefault("askUser", None)
@@ -2297,7 +2403,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> bool:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.set_status(thread_id, status=thinking, is_running=True)
+        if not _runtime_already_applied(metadata):
+            self._runtime.set_status(thread_id, status=thinking, is_running=True)
 
         def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
             pending.state["status"] = thinking
@@ -2312,7 +2419,8 @@ class WebUIChannel(Channel, WebhookMixin):
         metadata: dict | None = None,
     ) -> bool:
         thread_id = str((metadata or {}).get("chat_id", sender) or sender)
-        self._runtime.update_subagents_from_stream_state(thread_id, stream_state)
+        if not _runtime_already_applied(metadata):
+            self._runtime.update_subagents_from_stream_state(thread_id, stream_state)
         thinking_text = str(getattr(stream_state, "thinking_text", "") or "").rstrip()
         is_thinking = bool(getattr(stream_state, "is_thinking", False))
         status_value = thinking_text if is_thinking and thinking_text else None

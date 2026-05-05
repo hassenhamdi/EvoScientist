@@ -28,6 +28,28 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _with_created_at(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(payload)
+    normalized.setdefault("createdAt", _utc_now_iso())
+    return normalized
+
+
+def _subagent_id_from_payload(payload: dict[str, Any], fallback: str) -> str:
+    return str(payload.get("instance_id") or fallback)
+
+
+def _ask_user_prompt_id(prompt: dict[str, Any] | None) -> str:
+    if not isinstance(prompt, dict):
+        return ""
+    prompt_id = str(prompt.get("id", "") or "").strip()
+    if prompt_id:
+        return prompt_id
+    question = str(prompt.get("question", "") or "")
+    title = str(prompt.get("title", "") or "")
+    digest = hashlib.sha1(f"{title}\n{question}".encode()).hexdigest()[:12]
+    return f"ask_user_{digest}"
+
+
 def _normalize_tool_result(value: Any) -> str:
     """Serialize tool result payloads for UI consumption."""
     if value is None:
@@ -93,6 +115,7 @@ class ThreadRuntimeRegistry:
                     "activity": [],
                     "approval": None,
                     "askUser": None,
+                    "statusCreatedAt": None,
                     "updatedAt": _utc_now_iso(),
                 },
                 seq=0,
@@ -117,6 +140,19 @@ class ThreadRuntimeRegistry:
         runtime.events.append((runtime.seq, event))
         runtime.state["updatedAt"] = event["createdAt"]
         return runtime.seq
+
+    def _append_activity_locked(
+        self,
+        runtime: _ThreadRuntimeState,
+        activity_entry: dict[str, Any],
+    ) -> None:
+        activity = runtime.state.setdefault("activity", [])
+        if not isinstance(activity, list):
+            activity = []
+            runtime.state["activity"] = activity
+        activity.append(activity_entry)
+        if len(activity) > _MAX_ACTIVITY_ITEMS:
+            del activity[: len(activity) - _MAX_ACTIVITY_ITEMS]
 
     def seed_messages(
         self,
@@ -381,6 +417,77 @@ class ThreadRuntimeRegistry:
                     break
             return latest, output
 
+    def _record_ask_user_prompt_locked(
+        self,
+        runtime: _ThreadRuntimeState,
+        prompt: dict[str, Any],
+    ) -> None:
+        prompt_id = _ask_user_prompt_id(prompt)
+        seen_keys = runtime.state.setdefault("_seenAskUserActivityKeys", [])
+        if not isinstance(seen_keys, list):
+            seen_keys = []
+            runtime.state["_seenAskUserActivityKeys"] = seen_keys
+        key = f"prompt:{prompt_id}"
+        if key in seen_keys:
+            return
+        seen_keys.append(key)
+        if len(seen_keys) > 500:
+            del seen_keys[: len(seen_keys) - 500]
+
+        question = str(prompt.get("question", "") or "").strip()
+        title = str(prompt.get("title", "") or "Question").strip() or "Question"
+        self._append_activity_locked(
+            runtime,
+            {
+                "id": f"activity_{uuid.uuid4().hex}",
+                "type": "ask_user_prompt",
+                "agent": "main",
+                "title": title,
+                "detail": question,
+                "promptId": prompt_id,
+                "status": "complete",
+                "createdAt": str(prompt.get("createdAt") or _utc_now_iso()),
+            },
+        )
+
+    def _record_ask_user_reply_locked(
+        self,
+        runtime: _ThreadRuntimeState,
+        reply: str,
+    ) -> None:
+        prompt = runtime.state.get("askUser")
+        prompt = prompt if isinstance(prompt, dict) else None
+        prompt_id = _ask_user_prompt_id(prompt)
+        normalized_reply = str(reply).strip()
+        seen_keys = runtime.state.setdefault("_seenAskUserActivityKeys", [])
+        if not isinstance(seen_keys, list):
+            seen_keys = []
+            runtime.state["_seenAskUserActivityKeys"] = seen_keys
+        key = f"reply:{prompt_id}:{normalized_reply}"
+        if key in seen_keys:
+            return
+        seen_keys.append(key)
+        if len(seen_keys) > 500:
+            del seen_keys[: len(seen_keys) - 500]
+
+        question = str((prompt or {}).get("question", "") or "").strip()
+        title = "Cancelled" if normalized_reply.lower() == "cancel" else "Answered"
+        self._append_activity_locked(
+            runtime,
+            {
+                "id": f"activity_{uuid.uuid4().hex}",
+                "type": "ask_user_reply",
+                "agent": "operator",
+                "title": title,
+                "detail": normalized_reply or "cancel",
+                "result": normalized_reply,
+                "promptId": prompt_id,
+                "question": question,
+                "status": "complete",
+                "createdAt": _utc_now_iso(),
+            },
+        )
+
     def set_prompt(
         self,
         thread_id: str,
@@ -391,18 +498,32 @@ class ThreadRuntimeRegistry:
         with self._lock:
             runtime = self._ensure(thread_id)
             if approval is not _UNSET:
-                runtime.state["approval"] = copy.deepcopy(approval)
+                next_approval = (
+                    _with_created_at(approval)
+                    if isinstance(approval, dict)
+                    else copy.deepcopy(approval)
+                )
+                runtime.state["approval"] = next_approval
                 self._append_event_locked(
                     runtime,
                     "approval",
-                    {"threadId": thread_id, "approval": approval},
+                    {"threadId": thread_id, "approval": next_approval},
                 )
             if ask_user is not _UNSET:
-                runtime.state["askUser"] = copy.deepcopy(ask_user)
+                next_ask_user = (
+                    _with_created_at(ask_user)
+                    if isinstance(ask_user, dict)
+                    else copy.deepcopy(ask_user)
+                )
+                if isinstance(next_ask_user, dict):
+                    next_ask_user.setdefault("id", f"ask_user_{uuid.uuid4().hex}")
+                runtime.state["askUser"] = next_ask_user
+                if isinstance(next_ask_user, dict):
+                    self._record_ask_user_prompt_locked(runtime, next_ask_user)
                 self._append_event_locked(
                     runtime,
                     "ask_user",
-                    {"threadId": thread_id, "askUser": ask_user},
+                    {"threadId": thread_id, "askUser": next_ask_user},
                 )
 
     def submit_approval_decision(self, thread_id: str, decision: str) -> None:
@@ -431,9 +552,20 @@ class ThreadRuntimeRegistry:
             queue = self._pending_ask_user_replies.setdefault(thread_id, deque())
             queue.append(str(reply))
             runtime = self._ensure(thread_id)
+            self._record_ask_user_reply_locked(runtime, str(reply))
             self._append_event_locked(
                 runtime,
                 "ask_user_reply",
+                {"threadId": thread_id, "reply": str(reply)},
+            )
+
+    def record_ask_user_reply(self, thread_id: str, reply: str) -> None:
+        with self._lock:
+            runtime = self._ensure(thread_id)
+            self._record_ask_user_reply_locked(runtime, str(reply))
+            self._append_event_locked(
+                runtime,
+                "ask_user_reply_recorded",
                 {"threadId": thread_id, "reply": str(reply)},
             )
 
@@ -452,6 +584,7 @@ class ThreadRuntimeRegistry:
             runtime = self._ensure(thread_id)
             self._pending_cancel_requests.add(thread_id)
             runtime.state["status"] = "Stopping..."
+            runtime.state["statusCreatedAt"] = _utc_now_iso()
             runtime.state["isRunning"] = True
             self._append_event_locked(
                 runtime,
@@ -459,6 +592,7 @@ class ThreadRuntimeRegistry:
                 {
                     "threadId": thread_id,
                     "status": runtime.state["status"],
+                    "statusCreatedAt": runtime.state["statusCreatedAt"],
                     "isRunning": runtime.state["isRunning"],
                 },
             )
@@ -481,6 +615,7 @@ class ThreadRuntimeRegistry:
         with self._lock:
             runtime = self._ensure(thread_id)
             runtime.state["status"] = status
+            runtime.state["statusCreatedAt"] = _utc_now_iso() if status else None
             if is_running is not None:
                 runtime.state["isRunning"] = bool(is_running)
             self._append_event_locked(
@@ -489,6 +624,7 @@ class ThreadRuntimeRegistry:
                 {
                     "threadId": thread_id,
                     "status": status,
+                    "statusCreatedAt": runtime.state.get("statusCreatedAt"),
                     "isRunning": runtime.state.get("isRunning", False),
                 },
             )
@@ -503,12 +639,24 @@ class ThreadRuntimeRegistry:
                 {"threadId": thread_id, "isRunning": bool(is_running)},
             )
 
+    def clear_live_subagents(self, thread_id: str) -> None:
+        """Clear run-scoped subagent snapshots without deleting activity history."""
+        with self._lock:
+            runtime = self._ensure(thread_id)
+            runtime.state["subagents"] = []
+            self._append_event_locked(
+                runtime,
+                "subagents",
+                {"threadId": thread_id, "subagents": []},
+            )
+
     def begin_run(self, thread_id: str) -> None:
         """Reset live run-scoped fields for a new generation cycle."""
         with self._lock:
             runtime = self._ensure(thread_id)
             self._pending_cancel_requests.discard(thread_id)
             runtime.state["status"] = None
+            runtime.state["statusCreatedAt"] = None
             runtime.state["isRunning"] = True
             runtime.state["subagents"] = []
             runtime.state["activity"] = []
@@ -518,6 +666,7 @@ class ThreadRuntimeRegistry:
             runtime.state["_pendingFileToolCallsById"] = {}
             runtime.state["_pendingFileToolCallQueue"] = []
             runtime.state["_seenFileToolActivityKeys"] = []
+            runtime.state["_seenAskUserActivityKeys"] = []
             self._append_event_locked(
                 runtime,
                 "run_start",
@@ -577,8 +726,8 @@ class ThreadRuntimeRegistry:
         payload: dict[str, Any],
     ) -> None:
         raw_name = payload.get("subagent") or payload.get("name") or "sub-agent"
-        subagent_id = str(payload.get("instance_id") or raw_name)
         subagent_name = str(raw_name)
+        subagent_id = _subagent_id_from_payload(payload, subagent_name)
 
         with self._lock:
             runtime = self._ensure(thread_id)
@@ -604,11 +753,6 @@ class ThreadRuntimeRegistry:
                     }
                 )
 
-            activity = runtime.state.setdefault("activity", [])
-            if not isinstance(activity, list):
-                activity = []
-                runtime.state["activity"] = activity
-
             activity_entry: dict[str, Any] | None = None
             if event_type == "subagent_start":
                 description = str(payload.get("description", ""))
@@ -621,6 +765,7 @@ class ThreadRuntimeRegistry:
                 activity_entry = {
                     "id": f"activity_{uuid.uuid4().hex}",
                     "type": "subagent_start",
+                    "subagentId": subagent_id,
                     "agent": subagent_name,
                     "title": f"Started {subagent_name}",
                     "detail": description,
@@ -637,6 +782,7 @@ class ThreadRuntimeRegistry:
                 activity_entry = {
                     "id": f"activity_{uuid.uuid4().hex}",
                     "type": "subagent_tool_call",
+                    "subagentId": subagent_id,
                     "agent": subagent_name,
                     "title": f"{subagent_name} called {tool_name}",
                     "detail": "",
@@ -655,6 +801,7 @@ class ThreadRuntimeRegistry:
                 activity_entry = {
                     "id": f"activity_{uuid.uuid4().hex}",
                     "type": "subagent_tool_result",
+                    "subagentId": subagent_id,
                     "agent": subagent_name,
                     "title": f"{subagent_name} finished {tool_name}",
                     "detail": "",
@@ -671,6 +818,7 @@ class ThreadRuntimeRegistry:
                 activity_entry = {
                     "id": f"activity_{uuid.uuid4().hex}",
                     "type": "subagent_end",
+                    "subagentId": subagent_id,
                     "agent": subagent_name,
                     "title": f"Completed {subagent_name}",
                     "detail": "",
@@ -687,6 +835,7 @@ class ThreadRuntimeRegistry:
                 activity_entry = {
                     "id": f"activity_{uuid.uuid4().hex}",
                     "type": "subagent_text",
+                    "subagentId": subagent_id,
                     "agent": subagent_name,
                     "title": subagent_name,
                     "detail": content,
@@ -695,9 +844,7 @@ class ThreadRuntimeRegistry:
                 }
 
             if activity_entry:
-                activity.append(activity_entry)
-                if len(activity) > _MAX_ACTIVITY_ITEMS:
-                    del activity[: len(activity) - _MAX_ACTIVITY_ITEMS]
+                self._append_activity_locked(runtime, activity_entry)
 
             runtime.state["isRunning"] = True
             self._append_event_locked(
@@ -787,9 +934,7 @@ class ThreadRuntimeRegistry:
                 "status": "complete",
                 "createdAt": _utc_now_iso(),
             }
-            activity.append(activity_entry)
-            if len(activity) > _MAX_ACTIVITY_ITEMS:
-                del activity[: len(activity) - _MAX_ACTIVITY_ITEMS]
+            self._append_activity_locked(runtime, activity_entry)
 
             runtime.state["isRunning"] = bool(runtime.state.get("isRunning", False))
             self._append_event_locked(

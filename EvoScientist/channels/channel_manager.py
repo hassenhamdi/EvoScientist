@@ -461,6 +461,9 @@ def create_channel(name: str, config) -> Channel:
     """Create a channel instance using the registered factory for *name*."""
     factory = _CHANNEL_REGISTRY.get(name)
     if not factory:
+        _ensure_channels_registered([name])
+        factory = _CHANNEL_REGISTRY.get(name)
+    if not factory:
         raise ValueError(
             f"Unknown channel type: {name}. Available: {list(_CHANNEL_REGISTRY.keys())}"
         )

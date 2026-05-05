@@ -882,7 +882,12 @@ class TestStepChannels:
             patch("builtins.__import__", side_effect=_fake_import),
         ):
             mock_q.checkbox.return_value.ask.return_value = ["webui"]
-            mock_q.text.return_value.ask.side_effect = ["8010", "/webui", "secret-key"]
+            mock_q.text.return_value.ask.side_effect = [
+                "127.0.0.1",
+                "8010",
+                "/webui",
+                "secret-key",
+            ]
             mock_q.select.return_value.ask.return_value = False
             result = _step_channels(config)
 

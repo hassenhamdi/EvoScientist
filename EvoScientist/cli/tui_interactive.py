@@ -1943,6 +1943,21 @@ def run_textual_interactive(
                                             questions,
                                             ask_w,
                                         )
+                                        if result.get("status") == "answered":
+                                            runtime_registry.record_ask_user_reply(
+                                                effective_thread_id,
+                                                "\n".join(
+                                                    str(answer)
+                                                    for answer in result.get(
+                                                        "answers", []
+                                                    )
+                                                ),
+                                            )
+                                        else:
+                                            runtime_registry.record_ask_user_reply(
+                                                effective_thread_id,
+                                                "cancel",
+                                            )
                                     finally:
                                         runtime_registry.set_prompt(
                                             effective_thread_id,
@@ -2386,7 +2401,7 @@ def run_textual_interactive(
                 container.scroll_end(animate=False)
 
                 # Build channel callbacks (fire-and-forget to avoid blocking UI)
-                def _send_to_channel(coro, label: str) -> None:
+                def _send_to_channel(coro, label: str, timeout: int = 15) -> None:
                     loop = _ch_mod._bus_loop
                     if not loop:
                         return

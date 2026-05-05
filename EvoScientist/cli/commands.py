@@ -617,6 +617,38 @@ def _make_serve_cmd_completed_hook(
     return _hook
 
 
+def _channels_include(config: Any, channel_name: str) -> bool:
+    enabled = str(getattr(config, "channel_enabled", "") or "")
+    return channel_name in {part.strip() for part in enabled.split(",") if part.strip()}
+
+
+def _normalize_webui_base_path(base_path: str) -> str:
+    normalized = (base_path or "/webui").strip() or "/webui"
+    if not normalized.startswith("/"):
+        normalized = f"/{normalized}"
+    return normalized.rstrip("/") or "/webui"
+
+
+def _format_webui_url_host(bind_host: str) -> str:
+    host = (bind_host or "127.0.0.1").strip() or "127.0.0.1"
+    if host in {"127.0.0.1", "::1", "localhost"}:
+        return "localhost"
+    if host in {"0.0.0.0", "::"}:
+        return "localhost"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _webui_base_from_config(config: Any) -> str:
+    bind_host = str(getattr(config, "webui_bind_host", "127.0.0.1") or "127.0.0.1")
+    port = int(getattr(config, "webui_port", 8010) or 8010)
+    base_path = _normalize_webui_base_path(
+        str(getattr(config, "webui_base_path", "/webui") or "/webui")
+    )
+    return f"http://{_format_webui_url_host(bind_host)}:{port}{base_path}"
+
+
 def _serve_process_message(
     msg: ChannelMessage,
     *,
@@ -736,16 +768,19 @@ def _serve_process_message(
             console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
             return
 
-        effective_thread_id = (
-            str((msg.metadata or {}).get("thread_id", "")).strip()
-            or agent_holder["thread_id"]
-        )
         meta = build_metadata(runtime_workspace, model)
+        bridge_metadata = {
+            **(msg.metadata or {}),
+            **meta,
+            "thread_id": effective_thread_id,
+            "chat_id": effective_thread_id,
+            "workspace_dir": runtime_workspace,
+        }
         runtime_registry = get_thread_runtime_registry()
         bridge = build_runtime_bridge(
             thread_id=effective_thread_id,
             channel=msg.channel_ref,
-            metadata=msg.metadata,
+            metadata=bridge_metadata,
             send_async=_send_to_channel,
             fallback_hitl_prompt=lambda action_requests: channel_hitl_prompt(
                 action_requests, msg
@@ -755,7 +790,30 @@ def _serve_process_message(
             ),
             registry=runtime_registry,
         )
+        if not (msg.metadata or {}).get("webui_request_id"):
+            runtime_registry.append_user_message(effective_thread_id, msg.content)
         mark_run_started(effective_thread_id, registry=runtime_registry)
+        assistant_message = runtime_registry.start_assistant_message(
+            effective_thread_id
+        )
+        assistant_message_id = str(assistant_message.get("id", "") or "")
+        last_response_text = ""
+
+        def _on_stream_event(event_type: str, stream_state: Any) -> None:
+            nonlocal last_response_text
+            if bridge.on_stream_event is not None:
+                bridge.on_stream_event(event_type, stream_state)
+            response_text = str(getattr(stream_state, "response_text", "") or "")
+            if response_text == last_response_text:
+                return
+            last_response_text = response_text
+            runtime_registry.set_assistant_message_content(
+                effective_thread_id,
+                response_text,
+                message_id=assistant_message_id,
+            )
+
+        response = ""
         try:
             response = run_streaming(
                 ui_backend="cli",
@@ -768,7 +826,7 @@ def _serve_process_message(
                 on_thinking=bridge.on_thinking,
                 on_todo=bridge.on_todo,
                 on_file_write=bridge.on_file_write,
-                on_stream_event=bridge.on_stream_event,
+                on_stream_event=_on_stream_event,
                 on_raw_stream_event=bridge.on_raw_stream_event,
                 hitl_prompt_fn=bridge.hitl_prompt_fn,
                 ask_user_prompt_fn=bridge.ask_user_prompt_fn,
@@ -778,6 +836,16 @@ def _serve_process_message(
             response = f"Error: {e}"
             console.print(f"[red]Serve error: {e}[/red]")
         finally:
+            if response and response != last_response_text:
+                runtime_registry.set_assistant_message_content(
+                    effective_thread_id,
+                    response,
+                    message_id=assistant_message_id,
+                )
+            runtime_registry.finish_assistant_message(
+                effective_thread_id,
+                message_id=assistant_message_id,
+            )
             mark_run_finished(effective_thread_id, registry=runtime_registry)
 
         _set_channel_response(msg.msg_id, response)
@@ -996,6 +1064,17 @@ def serve(
 
     console.print(f"[dim]Thread: {tid}[/dim]")
     console.print(f"[dim]Workspace: {_shorten_path(ws)}[/dim]")
+    if _channels_include(config, "webui"):
+        webui_bind_host = str(
+            getattr(config, "webui_bind_host", "127.0.0.1") or "127.0.0.1"
+        ).strip()
+        console.print(f"[dim]WebUI base: {_webui_base_from_config(config)}[/dim]")
+        if webui_bind_host in {"0.0.0.0", "::"}:
+            console.print(
+                "[dim]WebUI bind: "
+                f"{webui_bind_host}:{getattr(config, 'webui_port', 8010)} "
+                "(use this machine's LAN IP from another device).[/dim]"
+            )
     console.print("[dim]Press Ctrl+C to stop.[/dim]\n")
 
     # Explicit SIGINT/SIGTERM handlers.  Python's default SIGINT raises
