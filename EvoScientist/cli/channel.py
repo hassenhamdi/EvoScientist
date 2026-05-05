@@ -713,6 +713,8 @@ def channel_hitl_prompt(
 _manager: Any | None = None  # ChannelManager
 _bus_loop: asyncio.AbstractEventLoop | None = None
 _bus_thread: threading.Thread | None = None
+_cli_agent: Any = None  # shared agent reference for in-process WebUI/native controls
+_cli_thread_id: str | None = None  # current channel-bound thread id
 
 
 def _channels_is_running(channel_type: str | None = None) -> bool:
@@ -730,6 +732,13 @@ def _channels_running_list() -> list[str]:
     return _manager.running_channels() if _manager else []
 
 
+def _get_running_channel(channel_type: str) -> Any | None:
+    """Return a running channel instance by type, if available."""
+    if _manager is None or not _channels_is_running(channel_type):
+        return None
+    return _manager.get_channel(channel_type)
+
+
 def _channels_stop(
     channel_type: str | None = None,
     *,
@@ -741,7 +750,7 @@ def _channels_stop(
     cleared once the channels are gone — the caller owns it (commands
     keep a reference via ``ctx.channel_runtime``).
     """
-    global _manager, _bus_loop, _bus_thread
+    global _manager, _bus_loop, _bus_thread, _cli_agent, _cli_thread_id
 
     if channel_type is None:
         # Stop everything
@@ -759,6 +768,8 @@ def _channels_stop(
         _manager = None
         _bus_loop = None
         _bus_thread = None
+        _cli_agent = None
+        _cli_thread_id = None
         if runtime is not None:
             runtime.clear()
         return
@@ -774,8 +785,11 @@ def _channels_stop(
         except Exception as e:
             _channel_logger.debug(f"Error removing channel {channel_type}: {e}")
 
-    if _manager and not _manager.running_channels() and runtime is not None:
-        runtime.clear()
+    if _manager and not _manager.running_channels():
+        _cli_agent = None
+        _cli_thread_id = None
+        if runtime is not None:
+            runtime.clear()
 
 
 def _start_channels_bus_mode(
@@ -790,7 +804,7 @@ def _start_channels_bus_mode(
     Creates a single event loop in a daemon thread running the bus,
     ChannelManager, and the inbound consumer.
     """
-    global _manager, _bus_loop, _bus_thread
+    global _manager, _bus_loop, _bus_thread, _cli_agent, _cli_thread_id
 
     from ..channels.channel_manager import ChannelManager
 
@@ -805,6 +819,8 @@ def _start_channels_bus_mode(
         channel.send_thinking = bool(effective_send_thinking)
 
     _manager = mgr
+    _cli_agent = agent
+    _cli_thread_id = thread_id
 
     def _bus_thread_entry():
         global _bus_loop
