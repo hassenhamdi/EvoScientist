@@ -650,7 +650,15 @@ def _serve_process_message(
     if not _claim_or_complete_channel_request(msg):
         return
 
-    runtime_workspace = agent_holder.get("workspace_dir") or workspace_dir
+    runtime_workspace = (
+        str((msg.metadata or {}).get("workspace_dir", "")).strip()
+        or agent_holder.get("workspace_dir")
+        or workspace_dir
+    )
+    effective_thread_id = (
+        str((msg.metadata or {}).get("thread_id", "")).strip()
+        or agent_holder["thread_id"]
+    )
 
     console.print(
         f"[dim][{msg.channel_type}] {msg.sender}: {escape(msg.content[:80])}[/dim]"
@@ -698,7 +706,7 @@ def _serve_process_message(
                 dispatch_channel_slash_command(
                     msg,
                     agent=agent_holder["agent"],
-                    thread_id=agent_holder["thread_id"],
+                    thread_id=effective_thread_id,
                     workspace_dir=runtime_workspace,
                     checkpointer=None,
                     append_system=lambda t, s="dim": console.print(t, style=s),

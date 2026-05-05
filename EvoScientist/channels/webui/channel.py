@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 import shlex
 import threading
 import uuid
@@ -30,11 +31,15 @@ from ...runtime import (
     get_thread_runtime_registry,
 )
 from ...runtime.native_ui import (
+    cleanup_temp_file,
+    create_workspace_archive,
     get_channels_overview,
     get_mcp_overview,
     get_skills_overview,
+    get_workspace_tree,
     install_mcp_servers,
     install_skills,
+    read_workspace_file_preview,
     remove_mcp,
     schedule_shutdown,
     start_channels,
@@ -122,6 +127,189 @@ def _normalize_tool_result(value: Any) -> str:
     except Exception:
         rendered = str(value)
     return rendered[:_MAX_TOOL_RESULT_CHARS]
+
+
+def _extract_file_tool_path(payload: dict[str, Any]) -> str:
+    args = payload.get("args", {})
+    if not isinstance(args, dict):
+        args = {}
+    return str(args.get("path") or args.get("file_path") or "").strip()
+
+
+def _dedupe_key_for_file_activity(
+    tool_name: str,
+    file_path: str,
+    tool_call_id: str,
+    payload: dict[str, Any],
+) -> str:
+    if tool_call_id:
+        return f"id:{tool_call_id}"
+    try:
+        rendered = json.dumps(payload, sort_keys=True, default=str)
+    except Exception:
+        rendered = str(payload)
+    digest = hashlib.sha1(rendered.encode("utf-8")).hexdigest()[:16]
+    return f"payload:{tool_name}:{file_path}:{digest}"
+
+
+def _remember_pending_file_tool_call(
+    state: dict[str, Any],
+    *,
+    tool_name: str,
+    file_path: str,
+    tool_call_id: str,
+) -> None:
+    if not tool_call_id and not file_path:
+        return
+
+    pending_by_id = state.setdefault("_pendingFileToolCallsById", {})
+    if not isinstance(pending_by_id, dict):
+        pending_by_id = {}
+        state["_pendingFileToolCallsById"] = pending_by_id
+
+    pending_queue = state.setdefault("_pendingFileToolCallQueue", [])
+    if not isinstance(pending_queue, list):
+        pending_queue = []
+        state["_pendingFileToolCallQueue"] = pending_queue
+
+    call = {"id": tool_call_id, "name": tool_name, "filePath": file_path}
+    if tool_call_id:
+        existing = pending_by_id.get(tool_call_id)
+        if isinstance(existing, dict):
+            existing["name"] = tool_name or existing.get("name", "")
+            if file_path:
+                existing["filePath"] = file_path
+            call = {
+                "id": tool_call_id,
+                "name": str(existing.get("name", "") or tool_name),
+                "filePath": str(existing.get("filePath", "") or file_path),
+            }
+        pending_by_id[tool_call_id] = call
+
+    for existing in pending_queue:
+        if not isinstance(existing, dict):
+            continue
+        if tool_call_id and existing.get("id") == tool_call_id:
+            existing["name"] = tool_name or existing.get("name", "")
+            if file_path:
+                existing["filePath"] = file_path
+            return
+
+    pending_queue.append(call)
+    if len(pending_queue) > 500:
+        del pending_queue[: len(pending_queue) - 500]
+
+
+def _resolve_completed_file_tool_path(
+    state: dict[str, Any],
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    payload: dict[str, Any],
+) -> str:
+    file_path = _extract_file_tool_path(payload)
+    pending_by_id = state.get("_pendingFileToolCallsById", {})
+    if not isinstance(pending_by_id, dict):
+        pending_by_id = {}
+
+    pending_queue = state.get("_pendingFileToolCallQueue", [])
+    if not isinstance(pending_queue, list):
+        pending_queue = []
+
+    if tool_call_id:
+        pending = pending_by_id.pop(tool_call_id, None)
+        if isinstance(pending, dict):
+            file_path = file_path or str(pending.get("filePath", "") or "")
+
+    matched_index: int | None = None
+    if not file_path or tool_call_id:
+        for index, pending in enumerate(pending_queue):
+            if not isinstance(pending, dict):
+                continue
+            pending_id = str(pending.get("id", "") or "")
+            pending_name = str(pending.get("name", "") or "")
+            if tool_call_id and pending_id != tool_call_id:
+                continue
+            if not tool_call_id and pending_name != tool_name:
+                continue
+            file_path = file_path or str(pending.get("filePath", "") or "")
+            matched_index = index
+            break
+
+    if matched_index is not None:
+        del pending_queue[matched_index]
+    elif not tool_call_id:
+        for index, pending in enumerate(pending_queue):
+            if not isinstance(pending, dict):
+                continue
+            if str(pending.get("name", "") or "") != tool_name:
+                continue
+            pending_path = str(pending.get("filePath", "") or "")
+            if not pending_path:
+                continue
+            file_path = file_path or pending_path
+            del pending_queue[index]
+            break
+
+    return file_path.strip()
+
+
+def _message_content_matches(
+    left: dict[str, Any],
+    right: dict[str, Any],
+) -> bool:
+    if left.get("role") != right.get("role"):
+        return False
+    left_content = str(left.get("content", "") or "")
+    right_content = str(right.get("content", "") or "")
+    if left_content == right_content:
+        return True
+    if left.get("role") == "assistant":
+        return left_content.startswith(right_content) or right_content.startswith(
+            left_content
+        )
+    return False
+
+
+def _transcript_prefix_matches(
+    candidate: list[dict[str, Any]],
+    baseline: list[dict[str, Any]],
+) -> bool:
+    if len(candidate) < len(baseline):
+        return False
+    return all(
+        _message_content_matches(candidate[index], baseline_message)
+        for index, baseline_message in enumerate(baseline)
+    )
+
+
+def _transcript_suffix_matches(
+    candidate: list[dict[str, Any]],
+    suffix: list[dict[str, Any]],
+) -> bool:
+    if len(candidate) < len(suffix):
+        return False
+    offset = len(candidate) - len(suffix)
+    return all(
+        _message_content_matches(candidate[offset + index], suffix_message)
+        for index, suffix_message in enumerate(suffix)
+    )
+
+
+def _merge_transcripts(
+    persisted: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge durable checkpoint history with process-live runtime messages."""
+    if not live:
+        return copy.deepcopy(persisted)
+    if not persisted:
+        return copy.deepcopy(live)
+    if _transcript_prefix_matches(live, persisted):
+        return copy.deepcopy(live)
+    if _transcript_suffix_matches(persisted, live):
+        return copy.deepcopy(persisted)
+    return [*copy.deepcopy(persisted), *copy.deepcopy(live)]
 
 
 @dataclass
@@ -229,6 +417,8 @@ class WebUIChannel(Channel, WebhookMixin):
             ("GET", self._route("/thread-state"), self._handle_thread_state),
             ("OPTIONS", self._route("/thread-events"), self._handle_options),
             ("GET", self._route("/thread-events"), self._handle_thread_events),
+            ("OPTIONS", self._route("/messages"), self._handle_options),
+            ("POST", self._route("/messages"), self._handle_messages_submit),
             ("OPTIONS", self._route("/commands/catalog"), self._handle_options),
             ("GET", self._route("/commands/catalog"), self._handle_commands_catalog),
             ("OPTIONS", self._route("/commands/execute"), self._handle_options),
@@ -259,6 +449,16 @@ class WebUIChannel(Channel, WebhookMixin):
             ),
             ("OPTIONS", self._route("/ui/channels/stop"), self._handle_options),
             ("POST", self._route("/ui/channels/stop"), self._handle_ui_channels_stop),
+            ("OPTIONS", self._route("/ui/files/tree"), self._handle_options),
+            ("GET", self._route("/ui/files/tree"), self._handle_ui_files_tree),
+            ("OPTIONS", self._route("/ui/files/read"), self._handle_options),
+            ("GET", self._route("/ui/files/read"), self._handle_ui_files_read),
+            ("OPTIONS", self._route("/ui/files/download-all"), self._handle_options),
+            (
+                "GET",
+                self._route("/ui/files/download-all"),
+                self._handle_ui_files_download_all,
+            ),
             ("OPTIONS", self._route("/ui/session/shutdown"), self._handle_options),
             (
                 "POST",
@@ -283,6 +483,7 @@ class WebUIChannel(Channel, WebhookMixin):
             "Access-Control-Allow-Headers": (
                 "Content-Type, Authorization, X-API-Key, X-Thread-Id"
             ),
+            "Access-Control-Expose-Headers": "Content-Disposition",
             "Access-Control-Max-Age": "86400",
             "Vary": "Origin",
         }
@@ -532,6 +733,75 @@ class WebUIChannel(Channel, WebhookMixin):
             {"type": "set", "path": ["activity"], "value": pending.state["activity"]},
         ]
 
+    def _apply_tool_event(
+        self,
+        pending: _PendingRun,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        tool_name = str(payload.get("name", "") or "").strip()
+        if tool_name not in {"write_file", "edit_file"}:
+            return []
+
+        if event_type not in {"tool_call", "tool_result"}:
+            return []
+
+        tool_call_id = str(
+            payload.get("id") or payload.get("tool_call_id") or ""
+        ).strip()
+        if event_type == "tool_call":
+            _remember_pending_file_tool_call(
+                pending.state,
+                tool_name=tool_name,
+                file_path=_extract_file_tool_path(payload),
+                tool_call_id=tool_call_id,
+            )
+            return []
+
+        if not bool(payload.get("success", True)):
+            return []
+
+        file_path = _resolve_completed_file_tool_path(
+            pending.state,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            payload=payload,
+        )
+        if not file_path:
+            return []
+
+        activity_key = _dedupe_key_for_file_activity(
+            tool_name,
+            file_path,
+            tool_call_id,
+            payload,
+        )
+        seen_keys = pending.state.setdefault("_seenFileToolActivityKeys", [])
+        if not isinstance(seen_keys, list):
+            seen_keys = []
+            pending.state["_seenFileToolActivityKeys"] = seen_keys
+        if activity_key in seen_keys:
+            return []
+        seen_keys.append(activity_key)
+        if len(seen_keys) > 500:
+            del seen_keys[: len(seen_keys) - 500]
+
+        pending.append_activity(
+            {
+                "id": f"activity_{uuid.uuid4().hex}",
+                "type": tool_name,
+                "agent": "main",
+                "title": f"{tool_name}({file_path})",
+                "detail": file_path,
+                "filePath": file_path,
+                "status": "complete",
+                "createdAt": _utc_now_iso(),
+            }
+        )
+        return [
+            {"type": "set", "path": ["activity"], "value": pending.state["activity"]}
+        ]
+
     async def send_subagent_event(
         self,
         sender: str,
@@ -545,6 +815,38 @@ class WebUIChannel(Channel, WebhookMixin):
         if pending is None:
             return
         ops = self._apply_subagent_event(pending, event_type, payload)
+        if not ops:
+            return
+        await pending.queue.put(("ops", ops))
+
+    def send_tool_event_nowait(
+        self,
+        sender: str,
+        event_type: str,
+        payload: dict[str, Any],
+        metadata: dict | None = None,
+    ) -> bool:
+        thread_id = str((metadata or {}).get("chat_id", sender) or sender)
+        self._runtime.apply_tool_event(thread_id, event_type, payload)
+
+        def _build_ops(pending: _PendingRun) -> list[dict[str, Any]]:
+            return self._apply_tool_event(pending, event_type, payload)
+
+        return self._enqueue_pending_ops_nowait(thread_id, _build_ops)
+
+    async def send_tool_event(
+        self,
+        sender: str,
+        event_type: str,
+        payload: dict[str, Any],
+        metadata: dict | None = None,
+    ) -> None:
+        thread_id = str((metadata or {}).get("chat_id", sender) or sender)
+        self._runtime.apply_tool_event(thread_id, event_type, payload)
+        pending = await self._get_pending_run(thread_id)
+        if pending is None:
+            return
+        ops = self._apply_tool_event(pending, event_type, payload)
         if not ops:
             return
         await pending.queue.put(("ops", ops))
@@ -722,6 +1024,17 @@ class WebUIChannel(Channel, WebhookMixin):
 
         runtime_state = self._runtime.snapshot(thread_id)
         if runtime_state:
+            runtime_messages = runtime_state.get("messages")
+            if isinstance(runtime_messages, list):
+                state["messages"] = _merge_transcripts(
+                    persisted_messages,
+                    [
+                        message
+                        for message in runtime_messages
+                        if isinstance(message, dict)
+                        and message.get("role") in {"user", "assistant"}
+                    ],
+                )
             for field in (
                 "status",
                 "isRunning",
@@ -743,6 +1056,119 @@ class WebUIChannel(Channel, WebhookMixin):
                 ),
                 "updatedAt": metadata.get("updated_at") if metadata else None,
                 "state": state,
+            },
+            headers=self._cors_headers(request),
+        )
+
+    async def _load_persisted_webui_messages(
+        self,
+        thread_id: str,
+    ) -> list[dict[str, Any]]:
+        from ...sessions import get_thread_messages
+
+        messages = await get_thread_messages(thread_id)
+        persisted_messages: list[dict[str, Any]] = []
+        for index, message in enumerate(messages):
+            role = _role_from_langchain_message(message)
+            if role is None:
+                continue
+            content = _text_from_langchain_message(message)
+            if not content:
+                continue
+            persisted_messages.append(
+                {
+                    "id": _stable_message_id(thread_id, role, index, content),
+                    "role": role,
+                    "content": content,
+                }
+            )
+        return persisted_messages
+
+    async def _handle_messages_submit(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": "invalid json"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "payload must be a JSON object"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        thread_id = self._extract_thread_id(request, payload)
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            thread_id = f"thread_{uuid.uuid4().hex}"
+        else:
+            thread_id = thread_id.strip()
+
+        content = str(payload.get("content") or payload.get("text") or "").strip()
+        if not content:
+            return web.json_response(
+                {"error": "content is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        persisted_messages = await self._load_persisted_webui_messages(thread_id)
+        runtime_state = self._runtime.snapshot(thread_id)
+        if not runtime_state.get("messages"):
+            self._runtime.seed_messages(
+                thread_id,
+                persisted_messages,
+            )
+
+        workspace_dir = await self._resolve_or_create_workspace(thread_id)
+        self._runtime.append_user_message(thread_id, content)
+        self._runtime.begin_run(thread_id)
+
+        try:
+            await self._publish_inbound(
+                thread_id=thread_id,
+                content=content,
+                request_id=str(uuid.uuid4()),
+                workspace_dir=workspace_dir,
+            )
+        except Exception as exc:
+            self._runtime.set_status(thread_id, status=None, is_running=False)
+            return web.json_response(
+                {"error": f"failed to queue message: {exc}"},
+                status=500,
+                headers=self._cors_headers(request),
+            )
+
+        next_state = self._runtime.snapshot(thread_id)
+        live_messages = next_state.get("messages")
+        if isinstance(live_messages, list):
+            next_state["messages"] = _merge_transcripts(
+                persisted_messages,
+                [
+                    message
+                    for message in live_messages
+                    if isinstance(message, dict)
+                    and message.get("role") in {"user", "assistant"}
+                ],
+            )
+
+        return web.json_response(
+            {
+                "ok": True,
+                "threadId": thread_id,
+                "state": next_state,
             },
             headers=self._cors_headers(request),
         )
@@ -832,6 +1258,51 @@ class WebUIChannel(Channel, WebhookMixin):
             return workspace
         return None
 
+    @staticmethod
+    def _workspace_name_for_thread(thread_id: str) -> str:
+        token = re.sub(r"[^A-Za-z0-9._-]+", "-", thread_id).strip(" .-_")
+        if not token:
+            token = "thread"
+        if token.startswith("webui_"):
+            return token[:120]
+        return f"webui_{token}"[:120]
+
+    async def _resolve_or_create_workspace(self, thread_id: str) -> str:
+        existing = await self._resolve_command_workspace(thread_id)
+        if existing:
+            return existing
+
+        from ...cli.agent import _create_session_workspace
+
+        workspace_name = self._workspace_name_for_thread(thread_id)
+        return await asyncio.to_thread(_create_session_workspace, workspace_name)
+
+    def _extract_thread_id(
+        self,
+        request: Any,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        data = payload or {}
+        return str(
+            request.query.get("threadId", "")
+            or data.get("threadId")
+            or data.get("clientThreadId")
+            or request.headers.get("X-Thread-Id", "")
+            or ""
+        ).strip()
+
+    def _schedule_temp_file_cleanup(
+        self,
+        file_path: str,
+        *,
+        delay_seconds: float = 120.0,
+    ) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            cleanup_temp_file(file_path)
+            return
+        loop.call_later(delay_seconds, cleanup_temp_file, file_path)
+
     async def _handle_commands_catalog(self, request):
         from aiohttp import web
 
@@ -873,12 +1344,7 @@ class WebUIChannel(Channel, WebhookMixin):
                 headers=self._cors_headers(request),
             )
 
-        thread_id = str(
-            request.headers.get("X-Thread-Id", "")
-            or payload.get("threadId")
-            or payload.get("clientThreadId")
-            or ""
-        ).strip()
+        thread_id = self._extract_thread_id(request, payload)
         if not thread_id:
             return web.json_response(
                 {"error": "threadId is required"},
@@ -1152,9 +1618,7 @@ class WebUIChannel(Channel, WebhookMixin):
         if channel_type:
             channel_types.append(channel_type)
 
-        thread_id = str(
-            payload.get("threadId") or request.headers.get("X-Thread-Id", "") or ""
-        ).strip()
+        thread_id = self._extract_thread_id(request, payload)
         result = await asyncio.to_thread(
             start_channels,
             channel_types,
@@ -1206,6 +1670,185 @@ class WebUIChannel(Channel, WebhookMixin):
             headers=self._cors_headers(request),
         )
 
+    async def _handle_ui_files_tree(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        thread_id = self._extract_thread_id(request)
+        if not thread_id:
+            return web.json_response(
+                {"error": "threadId is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        relative_path = str(request.query.get("path", "") or "")
+        try:
+            workspace_dir = await self._resolve_or_create_workspace(thread_id)
+            payload = await get_workspace_tree(
+                thread_id=thread_id,
+                relative_path=relative_path,
+                workspace_dir=workspace_dir,
+            )
+        except LookupError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=404,
+                headers=self._cors_headers(request),
+            )
+        except FileNotFoundError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=404,
+                headers=self._cors_headers(request),
+            )
+        except (NotADirectoryError, ValueError) as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+        except Exception as exc:
+            logger.exception("Failed to list workspace tree for %s", thread_id)
+            return web.json_response(
+                {"error": f"failed to list files: {exc}"},
+                status=500,
+                headers=self._cors_headers(request),
+            )
+
+        return web.json_response(payload, headers=self._cors_headers(request))
+
+    async def _handle_ui_files_read(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        thread_id = self._extract_thread_id(request)
+        if not thread_id:
+            return web.json_response(
+                {"error": "threadId is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        relative_path = str(request.query.get("path", "") or "")
+        if not relative_path.strip():
+            return web.json_response(
+                {"error": "path is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            workspace_dir = await self._resolve_or_create_workspace(thread_id)
+            payload = await read_workspace_file_preview(
+                thread_id=thread_id,
+                relative_path=relative_path,
+                workspace_dir=workspace_dir,
+            )
+        except LookupError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=404,
+                headers=self._cors_headers(request),
+            )
+        except FileNotFoundError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=404,
+                headers=self._cors_headers(request),
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+        except Exception as exc:
+            logger.exception("Failed to read workspace file for %s", thread_id)
+            return web.json_response(
+                {"error": f"failed to read file: {exc}"},
+                status=500,
+                headers=self._cors_headers(request),
+            )
+
+        return web.json_response(payload, headers=self._cors_headers(request))
+
+    async def _handle_ui_files_download_all(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        thread_id = self._extract_thread_id(request)
+        if not thread_id:
+            return web.json_response(
+                {"error": "threadId is required"},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+
+        try:
+            workspace_dir = await self._resolve_or_create_workspace(thread_id)
+            payload = await create_workspace_archive(
+                thread_id=thread_id,
+                workspace_dir=workspace_dir,
+            )
+        except LookupError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=404,
+                headers=self._cors_headers(request),
+            )
+        except FileNotFoundError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=400,
+                headers=self._cors_headers(request),
+            )
+        except Exception as exc:
+            logger.exception("Failed to build workspace archive for %s", thread_id)
+            return web.json_response(
+                {"error": f"failed to build archive: {exc}"},
+                status=500,
+                headers=self._cors_headers(request),
+            )
+
+        archive_path = str(payload.get("archivePath", "") or "")
+        download_name = str(payload.get("downloadName", "") or "workspace.zip")
+        if not archive_path:
+            return web.json_response(
+                {"error": "archive path missing"},
+                status=500,
+                headers=self._cors_headers(request),
+            )
+
+        self._schedule_temp_file_cleanup(archive_path)
+        response = web.FileResponse(
+            path=archive_path, headers=self._cors_headers(request)
+        )
+        response.headers["Content-Type"] = "application/zip"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Disposition"] = (
+            f'attachment; filename="{download_name}"'
+        )
+        return response
+
     async def _handle_ui_session_shutdown(self, request):
         from aiohttp import web
 
@@ -1256,13 +1899,7 @@ class WebUIChannel(Channel, WebhookMixin):
         except Exception:
             payload = {}
 
-        thread_id = str(
-            request.headers.get("X-Thread-Id", "")
-            or payload.get("threadId")
-            or payload.get("clientThreadId")
-            or request.query.get("threadId", "")
-            or ""
-        ).strip()
+        thread_id = self._extract_thread_id(request, payload)
         if not thread_id:
             return web.json_response(
                 {"error": "threadId is required"},
@@ -1420,12 +2057,7 @@ class WebUIChannel(Channel, WebhookMixin):
                 headers=self._cors_headers(request),
             )
 
-        thread_id = str(
-            request.headers.get("X-Thread-Id", "")
-            or payload.get("threadId")
-            or payload.get("clientThreadId")
-            or ""
-        ).strip()
+        thread_id = self._extract_thread_id(request, payload)
         decision = str(payload.get("decision", "")).strip().lower()
         if not thread_id or decision not in {"approve", "reject", "auto"}:
             return web.json_response(
@@ -1520,12 +2152,7 @@ class WebUIChannel(Channel, WebhookMixin):
                 headers=self._cors_headers(request),
             )
 
-        thread_id = str(
-            request.headers.get("X-Thread-Id", "")
-            or payload.get("threadId")
-            or payload.get("clientThreadId")
-            or ""
-        ).strip()
+        thread_id = self._extract_thread_id(request, payload)
         reply = str(payload.get("reply", "")).strip()
         if not thread_id:
             return web.json_response(
@@ -1727,19 +2354,23 @@ class WebUIChannel(Channel, WebhookMixin):
         thread_id: str,
         content: str,
         request_id: str,
+        workspace_dir: str = "",
     ) -> None:
         if not self._bus:
             raise ChannelError("webui channel is not attached to a MessageBus")
+        metadata = {
+            "chat_id": thread_id,
+            "thread_id": thread_id,
+            "webui_request_id": request_id,
+        }
+        if workspace_dir.strip():
+            metadata["workspace_dir"] = workspace_dir.strip()
         inbound = InboundMessage(
             channel=self.name,
             sender_id=thread_id,
             chat_id=thread_id,
             content=content,
-            metadata={
-                "chat_id": thread_id,
-                "thread_id": thread_id,
-                "webui_request_id": request_id,
-            },
+            metadata=metadata,
         )
         await self._bus.publish_inbound(inbound)
 
@@ -1820,10 +2451,7 @@ class WebUIChannel(Channel, WebhookMixin):
                 headers=self._cors_headers(request),
             )
 
-        header_thread_id = request.headers.get("X-Thread-Id", "")
-        thread_id = (
-            header_thread_id or payload.get("threadId") or payload.get("clientThreadId")
-        )
+        thread_id = self._extract_thread_id(request, payload)
         if not isinstance(thread_id, str) or not thread_id.strip():
             thread_id = f"thread_{uuid.uuid4().hex}"
         else:
@@ -1853,12 +2481,14 @@ class WebUIChannel(Channel, WebhookMixin):
 
         self._runtime.begin_run(thread_id)
         await pending.queue.put(("ops", [{"type": "set", "path": [], "value": state}]))
+        workspace_dir = await self._resolve_or_create_workspace(thread_id)
 
         try:
             await self._publish_inbound(
                 thread_id=thread_id,
                 content=latest_text,
                 request_id=str(uuid.uuid4()),
+                workspace_dir=workspace_dir,
             )
         except Exception as e:
             self._runtime.set_status(thread_id, status=None, is_running=False)
