@@ -1035,6 +1035,122 @@ def test_webui_channel_direct_subagent_events_still_update_runtime():
     assert activity[0]["subagentId"] == "research-agent:2"
 
 
+def test_runtime_registry_coalesces_subagent_text_without_evicting_tools():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-subagent-text-retention"
+    payload_base = {
+        "subagent": "research-agent",
+        "instance_id": "research-agent:retention",
+    }
+
+    registry.apply_subagent_event(
+        thread_id,
+        "subagent_start",
+        {
+            **payload_base,
+            "description": "research",
+        },
+    )
+    registry.apply_subagent_event(
+        thread_id,
+        "subagent_tool_call",
+        {
+            **payload_base,
+            "name": "execute",
+            "args": {},
+        },
+    )
+    registry.apply_subagent_event(
+        thread_id,
+        "subagent_tool_result",
+        {
+            **payload_base,
+            "name": "execute",
+            "content": "tool result",
+            "success": True,
+        },
+    )
+    for index in range(250):
+        registry.apply_subagent_event(
+            thread_id,
+            "subagent_text",
+            {
+                **payload_base,
+                "content": f"chunk-{index:03d} ",
+            },
+        )
+
+    activity = registry.snapshot(thread_id)["activity"]
+    activity_types = [item["type"] for item in activity]
+    text_entries = [item for item in activity if item["type"] == "subagent_text"]
+
+    assert activity_types[:3] == [
+        "subagent_start",
+        "subagent_tool_call",
+        "subagent_tool_result",
+    ]
+    assert len(text_entries) == 1
+    assert "chunk-249" in text_entries[0]["detail"]
+    assert "chunk-000" not in text_entries[0]["detail"]
+
+
+def test_webui_pending_run_coalesces_subagent_text_without_evicting_tools():
+    channel = WebUIChannel(WebUIConfig())
+    pending = _PendingRun(
+        thread_id="thread-pending-subagent-text-retention",
+        state={
+            "messages": [],
+            "subagents": [],
+            "activity": [],
+        },
+        assistant_message_id="assistant-1",
+    )
+    payload_base = {
+        "subagent": "research-agent",
+        "instance_id": "research-agent:pending-retention",
+    }
+
+    channel._apply_subagent_event(
+        pending,
+        "subagent_tool_call",
+        {
+            **payload_base,
+            "name": "execute",
+            "args": {},
+        },
+    )
+    channel._apply_subagent_event(
+        pending,
+        "subagent_tool_result",
+        {
+            **payload_base,
+            "name": "execute",
+            "content": "tool result",
+            "success": True,
+        },
+    )
+    for index in range(250):
+        channel._apply_subagent_event(
+            pending,
+            "subagent_text",
+            {
+                **payload_base,
+                "content": f"chunk-{index:03d} ",
+            },
+        )
+
+    activity = pending.state["activity"]
+    text_entries = [item for item in activity if item["type"] == "subagent_text"]
+
+    assert [item["type"] for item in activity[:2]] == [
+        "subagent_tool_call",
+        "subagent_tool_result",
+    ]
+    assert len(text_entries) == 1
+    assert "chunk-249" in text_entries[0]["detail"]
+    assert "chunk-000" not in text_entries[0]["detail"]
+
+
 def test_mark_run_finished_clears_live_subagents_not_activity():
     registry = ThreadRuntimeRegistry()
     thread_id = "thread-finish-live-subagents"

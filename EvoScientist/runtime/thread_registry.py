@@ -19,6 +19,7 @@ from typing import Any
 _MAX_ACTIVITY_ITEMS = 200
 _MAX_EVENT_BUFFER = 2000
 _MAX_TOOL_RESULT_CHARS = 8000
+_MAX_SUBAGENT_TEXT_CHARS = 1200
 _MAX_SEEN_TOOL_IDS = 500
 _UNSET = object()
 _FILE_TOOL_NAMES = {"write_file", "edit_file"}
@@ -61,6 +62,44 @@ def _normalize_tool_result(value: Any) -> str:
     except Exception:
         rendered = str(value)
     return rendered[:_MAX_TOOL_RESULT_CHARS]
+
+
+def _append_bounded_subagent_text(current: str, chunk: str) -> str:
+    combined = f"{current}{chunk}"
+    if len(combined) <= _MAX_SUBAGENT_TEXT_CHARS:
+        return combined
+    return f"...{combined[-(_MAX_SUBAGENT_TEXT_CHARS - 3) :]}"
+
+
+def _coalesce_subagent_text_activity(
+    activity: list[Any],
+    activity_entry: dict[str, Any],
+) -> bool:
+    subagent_id = activity_entry.get("subagentId")
+    if not subagent_id:
+        return False
+
+    chunk = str(activity_entry.get("detail", "") or "")
+    for existing in reversed(activity):
+        if not isinstance(existing, dict) or existing.get("subagentId") != subagent_id:
+            continue
+
+        existing_type = existing.get("type")
+        if existing_type == "subagent_text":
+            existing["detail"] = _append_bounded_subagent_text(
+                str(existing.get("detail", "") or ""),
+                chunk,
+            )
+            existing["status"] = activity_entry.get("status", existing.get("status"))
+            existing["createdAt"] = activity_entry.get(
+                "createdAt", existing.get("createdAt")
+            )
+            return True
+
+        if existing_type in {"subagent_start", "subagent_end"}:
+            return False
+
+    return False
 
 
 def _extract_file_tool_path(payload: dict[str, Any]) -> str:
@@ -150,6 +189,10 @@ class ThreadRuntimeRegistry:
         if not isinstance(activity, list):
             activity = []
             runtime.state["activity"] = activity
+        if activity_entry.get("type") == "subagent_text" and (
+            _coalesce_subagent_text_activity(activity, activity_entry)
+        ):
+            return
         activity.append(activity_entry)
         if len(activity) > _MAX_ACTIVITY_ITEMS:
             del activity[: len(activity) - _MAX_ACTIVITY_ITEMS]
