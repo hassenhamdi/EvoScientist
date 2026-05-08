@@ -24,6 +24,7 @@ from EvoScientist.runtime.command_runtime import (
 )
 from EvoScientist.runtime.native_ui import (
     get_models_overview,
+    get_ui_stats,
     get_workspace_tree,
     set_provider_base_url,
 )
@@ -530,6 +531,7 @@ def test_webui_routes_include_native_ui_endpoints():
     channel = WebUIChannel(WebUIConfig())
     routes = {(method, path) for method, path, _handler in channel._webhook_routes()}
 
+    assert ("GET", "/webui/ui/stats") in routes
     assert ("GET", "/webui/ui/skills") in routes
     assert ("POST", "/webui/ui/skills/install") in routes
     assert ("GET", "/webui/ui/models") in routes
@@ -545,6 +547,63 @@ def test_webui_routes_include_native_ui_endpoints():
     assert ("GET", "/webui/ui/files/download-all") in routes
     assert ("POST", "/webui/ui/session/shutdown") in routes
     assert ("POST", "/webui/messages") in routes
+
+
+def test_ui_stats_reports_skills_and_memories(monkeypatch, tmp_path):
+    import EvoScientist.paths as paths_mod
+    import EvoScientist.tools.skills_manager as skills_manager
+
+    memories_dir = tmp_path / "memories"
+    memories_dir.mkdir()
+    (memories_dir / "MEMORY.md").write_text("remember this\n", encoding="utf-8")
+    (memories_dir / ".hidden.md").write_text("ignore\n", encoding="utf-8")
+    hidden_dir = memories_dir / ".hidden"
+    hidden_dir.mkdir()
+    (hidden_dir / "secret.md").write_text("ignore\n", encoding="utf-8")
+    nested_dir = memories_dir / "research"
+    nested_dir.mkdir()
+    (nested_dir / "notes.md").write_text("notes\n", encoding="utf-8")
+    skill_dir = tmp_path / "skill-a"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: skill-a\n---\n", encoding="utf-8")
+
+    monkeypatch.setattr(paths_mod, "MEMORIES_DIR", memories_dir)
+    monkeypatch.setattr(
+        skills_manager,
+        "list_skills",
+        lambda include_system=False: [
+            SimpleNamespace(
+                name="skill-a",
+                source="workspace",
+                path=skill_dir,
+            )
+        ],
+    )
+
+    payload = _run(get_ui_stats())
+
+    assert payload["skills"]["total"] == 1
+    assert payload["skills"]["items"][0]["key"].startswith("workspace:skill-a:")
+    assert payload["skills"]["items"][0]["updatedAt"]
+    assert payload["memories"]["total"] == 2
+    assert [item["path"] for item in payload["memories"]["items"]] == [
+        "MEMORY.md",
+        "research/notes.md",
+    ]
+    assert all(item["updatedAt"] for item in payload["memories"]["items"])
+
+
+def test_ui_stats_handles_missing_memory_dir(monkeypatch, tmp_path):
+    import EvoScientist.paths as paths_mod
+    import EvoScientist.tools.skills_manager as skills_manager
+
+    monkeypatch.setattr(paths_mod, "MEMORIES_DIR", tmp_path / "missing")
+    monkeypatch.setattr(skills_manager, "list_skills", lambda include_system=False: [])
+
+    payload = _run(get_ui_stats())
+
+    assert payload["skills"] == {"total": 0, "items": []}
+    assert payload["memories"] == {"total": 0, "items": []}
 
 
 def test_provider_base_url_update_writes_config_and_env(monkeypatch):

@@ -204,6 +204,98 @@ def cleanup_temp_file(path: str) -> None:
         return
 
 
+def _mtime_iso(path: Path) -> str | None:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
+    except OSError:
+        return None
+
+
+def _skill_updated_at(path: Path) -> str | None:
+    candidates = [path, path / "SKILL.md"]
+    mtimes: list[float] = []
+    for candidate in candidates:
+        try:
+            mtimes.append(candidate.stat().st_mtime)
+        except OSError:
+            continue
+    if not mtimes:
+        return None
+    return datetime.fromtimestamp(max(mtimes), UTC).isoformat()
+
+
+def _scan_memory_items() -> list[dict[str, Any]]:
+    from .. import paths
+
+    root = Path(paths.MEMORIES_DIR).expanduser()
+    if not root.exists() or not root.is_dir():
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in root.rglob("*"):
+        try:
+            relative = entry.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        parts = relative.split("/")
+        if any(part.startswith(".") for part in parts):
+            continue
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        try:
+            stats = entry.stat()
+        except OSError:
+            continue
+        items.append(
+            {
+                "key": relative,
+                "path": relative,
+                "size": int(stats.st_size),
+                "updatedAt": _mtime_iso(entry),
+            }
+        )
+
+    items.sort(key=lambda item: str(item.get("path", "")).lower())
+    return items
+
+
+async def get_ui_stats() -> dict[str, Any]:
+    def _build() -> dict[str, Any]:
+        from ..tools.skills_manager import list_skills
+
+        skills = list_skills(include_system=True)
+        skill_items = [
+            {
+                "key": f"{skill.source}:{skill.name}:{skill.path}",
+                "name": skill.name,
+                "source": skill.source,
+                "path": str(skill.path),
+                "updatedAt": _skill_updated_at(Path(skill.path)),
+            }
+            for skill in skills
+        ]
+        skill_items.sort(
+            key=lambda item: (
+                str(item.get("source", "")).lower(),
+                str(item.get("name", "")).lower(),
+            )
+        )
+        memories = _scan_memory_items()
+
+        return {
+            "skills": {
+                "total": len(skill_items),
+                "items": skill_items,
+            },
+            "memories": {
+                "total": len(memories),
+                "items": memories,
+            },
+        }
+
+    return await asyncio.to_thread(_build)
+
+
 async def get_skills_overview(
     *,
     tag: str = "",

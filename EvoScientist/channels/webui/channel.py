@@ -37,6 +37,7 @@ from ...runtime.native_ui import (
     get_mcp_overview,
     get_models_overview,
     get_skills_overview,
+    get_ui_stats,
     get_workspace_tree,
     install_mcp_servers,
     install_skills,
@@ -583,6 +584,8 @@ class WebUIChannel(Channel, WebhookMixin):
             ),
             ("OPTIONS", self._route("/ui/channels/stop"), self._handle_options),
             ("POST", self._route("/ui/channels/stop"), self._handle_ui_channels_stop),
+            ("OPTIONS", self._route("/ui/stats"), self._handle_options),
+            ("GET", self._route("/ui/stats"), self._handle_ui_stats),
             ("OPTIONS", self._route("/ui/files/tree"), self._handle_options),
             ("GET", self._route("/ui/files/tree"), self._handle_ui_files_tree),
             ("OPTIONS", self._route("/ui/files/read"), self._handle_options),
@@ -1571,6 +1574,19 @@ class WebUIChannel(Channel, WebhookMixin):
             tag=str(request.query.get("tag", "") or ""),
             search=str(request.query.get("search", "") or ""),
         )
+        return web.json_response(payload, headers=self._cors_headers(request))
+
+    async def _handle_ui_stats(self, request):
+        from aiohttp import web
+
+        if not self._check_auth(request):
+            return web.json_response(
+                {"error": "unauthorized"},
+                status=401,
+                headers=self._cors_headers(request),
+            )
+
+        payload = await get_ui_stats()
         return web.json_response(payload, headers=self._cors_headers(request))
 
     async def _handle_ui_skills_install(self, request):
