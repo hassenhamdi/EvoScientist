@@ -318,15 +318,21 @@ def _message_content_matches(
 ) -> bool:
     if left.get("role") != right.get("role"):
         return False
-    left_content = str(left.get("content", "") or "")
-    right_content = str(right.get("content", "") or "")
+    left_content = _normalize_transcript_match_text(left.get("content", ""))
+    right_content = _normalize_transcript_match_text(right.get("content", ""))
     if left_content == right_content:
         return True
+    if not left_content or not right_content:
+        return False
     if left.get("role") == "assistant":
         return left_content.startswith(right_content) or right_content.startswith(
             left_content
         )
     return False
+
+
+def _normalize_transcript_match_text(value: Any) -> str:
+    return " ".join(str(value or "").replace("\r\n", "\n").split())
 
 
 def _transcript_prefix_matches(
@@ -398,14 +404,26 @@ def _merge_transcripts(
     if not persisted:
         return copy.deepcopy(live)
     if _transcript_prefix_matches(live, persisted):
+        extra = live[len(persisted) :]
+        if extra and _transcript_suffix_matches(persisted, extra):
+            return copy.deepcopy(live[: len(persisted)])
         return copy.deepcopy(live)
-    if _transcript_suffix_matches(persisted, live):
+    if _transcript_prefix_matches(persisted, live):
+        extra = persisted[len(live) :]
+        if extra and _transcript_suffix_matches(live, extra):
+            return copy.deepcopy(persisted[: len(live)])
         return copy.deepcopy(persisted)
+    if _transcript_suffix_matches(persisted, live):
+        overlap = len(live)
+        return [
+            *copy.deepcopy(persisted[: len(persisted) - overlap]),
+            *copy.deepcopy(live),
+        ]
     persisted_live_overlap = _longest_transcript_overlap(persisted, live)
     if persisted_live_overlap:
         return [
-            *copy.deepcopy(persisted),
-            *copy.deepcopy(live[persisted_live_overlap:]),
+            *copy.deepcopy(persisted[: len(persisted) - persisted_live_overlap]),
+            *copy.deepcopy(live),
         ]
     live_persisted_overlap = _longest_transcript_overlap(live, persisted)
     if live_persisted_overlap:
@@ -417,6 +435,36 @@ def _merge_transcripts(
     if common_suffix >= 2:
         return copy.deepcopy(live if len(live) >= len(persisted) else persisted)
     return [*copy.deepcopy(persisted), *copy.deepcopy(live)]
+
+
+def _has_live_runtime_context(state: dict[str, Any]) -> bool:
+    if bool(state.get("isRunning")):
+        return True
+    if state.get("status") or state.get("approval") or state.get("askUser"):
+        return True
+    for state_field in ("activity", "subagents"):
+        value = state.get(state_field)
+        if isinstance(value, list) and value:
+            return True
+    return False
+
+
+def _runtime_transcript_or_merged(
+    persisted_messages: list[dict[str, Any]],
+    runtime_state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    runtime_messages = runtime_state.get("messages")
+    if not isinstance(runtime_messages, list):
+        return copy.deepcopy(persisted_messages)
+
+    live_messages = [
+        message
+        for message in runtime_messages
+        if isinstance(message, dict) and message.get("role") in {"user", "assistant"}
+    ]
+    if _has_live_runtime_context(runtime_state):
+        return copy.deepcopy(live_messages or persisted_messages)
+    return _merge_transcripts(persisted_messages, live_messages)
 
 
 @dataclass
@@ -1182,17 +1230,10 @@ class WebUIChannel(Channel, WebhookMixin):
 
         runtime_state = self._runtime.snapshot(thread_id)
         if runtime_state:
-            runtime_messages = runtime_state.get("messages")
-            if isinstance(runtime_messages, list):
-                state["messages"] = _merge_transcripts(
-                    persisted_messages,
-                    [
-                        message
-                        for message in runtime_messages
-                        if isinstance(message, dict)
-                        and message.get("role") in {"user", "assistant"}
-                    ],
-                )
+            state["messages"] = _runtime_transcript_or_merged(
+                persisted_messages,
+                runtime_state,
+            )
             for field in (
                 "status",
                 "isRunning",
@@ -1310,17 +1351,10 @@ class WebUIChannel(Channel, WebhookMixin):
             )
 
         next_state = self._runtime.snapshot(thread_id)
-        live_messages = next_state.get("messages")
-        if isinstance(live_messages, list):
-            next_state["messages"] = _merge_transcripts(
-                persisted_messages,
-                [
-                    message
-                    for message in live_messages
-                    if isinstance(message, dict)
-                    and message.get("role") in {"user", "assistant"}
-                ],
-            )
+        next_state["messages"] = _runtime_transcript_or_merged(
+            persisted_messages,
+            next_state,
+        )
 
         return web.json_response(
             {

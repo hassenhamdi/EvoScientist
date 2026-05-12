@@ -64,6 +64,10 @@ def _normalize_tool_result(value: Any) -> str:
     return rendered[:_MAX_TOOL_RESULT_CHARS]
 
 
+def _normalize_message_content(value: Any) -> str:
+    return " ".join(str(value or "").replace("\r\n", "\n").split())
+
+
 def _append_bounded_subagent_text(current: str, chunk: str) -> str:
     combined = f"{current}{chunk}"
     if len(combined) <= _MAX_SUBAGENT_TEXT_CHARS:
@@ -247,6 +251,7 @@ class ThreadRuntimeRegistry:
         *,
         message_id: str | None = None,
     ) -> dict[str, Any]:
+        normalized_content = _normalize_message_content(content)
         message = {
             "id": message_id or f"user_{uuid.uuid4().hex}",
             "role": "user",
@@ -259,6 +264,17 @@ class ThreadRuntimeRegistry:
             if not isinstance(messages, list):
                 messages = []
                 runtime.state["messages"] = messages
+            for existing in reversed(messages):
+                if not isinstance(existing, dict):
+                    continue
+                if existing.get("role") != "user":
+                    break
+                if (
+                    _normalize_message_content(existing.get("content", ""))
+                    == normalized_content
+                ):
+                    runtime.state["_activeAssistantMessageId"] = None
+                    return copy.deepcopy(existing)
             messages.append(copy.deepcopy(message))
             runtime.state["_activeAssistantMessageId"] = None
             self._append_event_locked(
@@ -289,6 +305,27 @@ class ThreadRuntimeRegistry:
                         and existing.get("id") == active_id
                         and existing.get("role") == "assistant"
                     ):
+                        return copy.deepcopy(existing)
+
+            last_user_index: int | None = None
+            for index in range(len(messages) - 1, -1, -1):
+                message_at_index = messages[index]
+                if (
+                    isinstance(message_at_index, dict)
+                    and message_at_index.get("role") == "user"
+                ):
+                    last_user_index = index
+                    break
+
+            if last_user_index is not None:
+                trailing = messages[last_user_index + 1 :]
+                if len(trailing) == 1:
+                    existing = trailing[0]
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("role") == "assistant"
+                    ):
+                        runtime.state["_activeAssistantMessageId"] = existing.get("id")
                         return copy.deepcopy(existing)
 
             message = {

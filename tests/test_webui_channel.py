@@ -16,6 +16,7 @@ from EvoScientist.channels.webui.channel import (
     WebUIConfig,
     _merge_transcripts,
     _PendingRun,
+    _runtime_transcript_or_merged,
 )
 from EvoScientist.runtime import build_runtime_bridge, mark_run_finished
 from EvoScientist.runtime.command_runtime import (
@@ -147,7 +148,7 @@ def test_webui_merge_transcripts_avoids_duplicate_completed_turn():
     ]
 
 
-def test_webui_merge_transcripts_preserves_persisted_when_live_is_current_suffix():
+def test_webui_merge_transcripts_prefers_live_current_suffix():
     persisted = [
         {"id": "p-u1", "role": "user", "content": "old"},
         {"id": "p-a1", "role": "assistant", "content": "old answer"},
@@ -161,7 +162,81 @@ def test_webui_merge_transcripts_preserves_persisted_when_live_is_current_suffix
 
     merged = _merge_transcripts(persisted, live)
 
-    assert merged == persisted
+    assert [message["id"] for message in merged] == [
+        "p-u1",
+        "p-a1",
+        "l-u2",
+        "l-a2",
+    ]
+
+
+def test_webui_merge_transcripts_collapses_live_duplicate_suffix_block():
+    persisted = [
+        {"id": "p-u1", "role": "user", "content": "old"},
+        {"id": "p-a1", "role": "assistant", "content": "old answer"},
+        {"id": "p-u2", "role": "user", "content": "new prompt"},
+        {"id": "p-a2", "role": "assistant", "content": "final answer"},
+    ]
+    live = [
+        {"id": "l-u1", "role": "user", "content": "old"},
+        {"id": "l-a1", "role": "assistant", "content": "old answer"},
+        {"id": "l-u2", "role": "user", "content": "new prompt"},
+        {"id": "l-a2", "role": "assistant", "content": "final answer"},
+        {"id": "l-u2-dup", "role": "user", "content": "new prompt"},
+        {"id": "l-a2-dup", "role": "assistant", "content": "final answer"},
+    ]
+
+    merged = _merge_transcripts(persisted, live)
+
+    assert [message["content"] for message in merged] == [
+        "old",
+        "old answer",
+        "new prompt",
+        "final answer",
+    ]
+
+
+def test_webui_merge_transcripts_collapses_normalized_live_duplicate_block():
+    persisted = [
+        {"id": "p-u1", "role": "user", "content": "new prompt"},
+        {"id": "p-a1", "role": "assistant", "content": "final answer\n\n"},
+    ]
+    live = [
+        {"id": "l-u1", "role": "user", "content": "new   prompt"},
+        {"id": "l-a1", "role": "assistant", "content": "final answer"},
+    ]
+
+    merged = _merge_transcripts(persisted, live)
+
+    assert [message["id"] for message in merged] == ["l-u1", "l-a1"]
+
+
+def test_webui_live_runtime_context_prefers_runtime_transcript():
+    persisted = [
+        {"id": "p-u1", "role": "user", "content": "query"},
+        {"id": "p-a1", "role": "assistant", "content": "answer"},
+    ]
+    runtime_state = {
+        "messages": [
+            {"id": "l-u1", "role": "user", "content": "query", "createdAt": "2"},
+            {"id": "l-a1", "role": "assistant", "content": "answer", "createdAt": "4"},
+        ],
+        "activity": [
+            {
+                "id": "activity-1",
+                "type": "subagent_start",
+                "agent": "research-agent",
+                "title": "Started research-agent",
+                "status": "running",
+                "createdAt": "3",
+            }
+        ],
+        "isRunning": False,
+    }
+
+    merged = _runtime_transcript_or_merged(persisted, runtime_state)
+
+    assert [message["id"] for message in merged] == ["l-u1", "l-a1"]
 
 
 def test_webui_check_auth():
@@ -946,6 +1021,34 @@ def test_runtime_registry_tracks_backend_owned_messages():
         "assistant_delta",
         "assistant_delta",
         "assistant_done",
+    ]
+
+
+def test_runtime_registry_reuses_seeded_current_turn_messages():
+    registry = ThreadRuntimeRegistry()
+    thread_id = "thread-seeded-current"
+
+    registry.seed_messages(
+        thread_id,
+        [
+            {"id": "u1", "role": "user", "content": "new prompt"},
+        ],
+    )
+    user = registry.append_user_message(thread_id, "new   prompt")
+    assistant = registry.start_assistant_message(thread_id)
+    registry.set_assistant_message_content(
+        thread_id,
+        "updated answer",
+        message_id=assistant["id"],
+    )
+
+    state = registry.snapshot(thread_id)
+
+    assert user["id"] == "u1"
+    assert assistant["id"].startswith("assistant_")
+    assert [(message["role"], message["content"]) for message in state["messages"]] == [
+        ("user", "new prompt"),
+        ("assistant", "updated answer"),
     ]
 
 
