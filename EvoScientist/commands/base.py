@@ -68,8 +68,7 @@ class ChannelRuntime:
     ) -> None:
         self.agent = agent
         self.thread_id = thread_id
-        if checkpointer is not None:
-            self.checkpointer = checkpointer
+        self.checkpointer = checkpointer
 
     def clear(self) -> None:
         self.agent = None

@@ -886,8 +886,8 @@ class TestStepChannels:
                 "127.0.0.1",
                 "8010",
                 "/webui",
-                "secret-key",
             ]
+            mock_q.password.return_value.ask.return_value = "secret-key"
             mock_q.select.return_value.ask.return_value = False
             result = _step_channels(config)
 

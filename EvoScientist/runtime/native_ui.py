@@ -1107,6 +1107,9 @@ async def read_workspace_file_preview(
         raise ValueError(f"path is not a file: {normalized_rel}")
     if target_file.is_symlink():
         raise ValueError("symlinks are not supported")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be greater than 0")
+    max_bytes = min(max_bytes, _MAX_FILE_PREVIEW_BYTES)
 
     stats = target_file.stat()
     with target_file.open("rb") as handle:

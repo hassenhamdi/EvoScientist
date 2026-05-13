@@ -1138,6 +1138,8 @@ class ThreadRuntimeRegistry:
     def clear_thread(self, thread_id: str) -> None:
         with self._lock:
             self._threads.pop(thread_id, None)
+            self._pending_approval_decisions.pop(thread_id, None)
+            self._pending_ask_user_replies.pop(thread_id, None)
             self._pending_cancel_requests.discard(thread_id)
 
 

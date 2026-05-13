@@ -11,6 +11,7 @@ import logging
 import queue
 import random
 import sys
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -222,6 +223,7 @@ _SUMMARY_CONTINUATION_EVENTS = {
     "summarization",
     "usage_stats",
 }
+_WORKSPACE_AGENT_CACHE_LIMIT = 4
 
 
 async def _sync_tui_command_completion(
@@ -411,7 +413,7 @@ def run_textual_interactive(
             self._conversation_tid = thread_id_value
             self._workspace_dir = workspace
             self._checkpointer = checkpointer
-            self._workspace_agents: dict[str, Any] = {}
+            self._workspace_agents: OrderedDict[str, Any] = OrderedDict()
             self._channel_send_thinking = channel_send_thinking_value
             self._resumed = resumed
             self._resume_warning = resume_warning
@@ -476,7 +478,7 @@ def run_textual_interactive(
         def _on_agent_load_success(self, agent: Any) -> None:
             workspace_key = _normalize_workspace_key(self._workspace_dir)
             if workspace_key:
-                self._workspace_agents[workspace_key] = agent
+                self._cache_workspace_agent(workspace_key, agent)
             if _channels_is_running():
                 self._channel_runtime.bind(
                     agent,
@@ -539,7 +541,41 @@ def run_textual_interactive(
                 self._start_background_agent_load(self._workspace_dir)
             return await self._agent_loader.await_ready()
 
-        def _agent_for_workspace(self, workspace_dir: str | None) -> Any:
+        def _schedule_agent_cleanup(self, agent: Any) -> None:
+            async def _cleanup() -> None:
+                for method_name in ("aclose", "close", "shutdown"):
+                    method = getattr(agent, method_name, None)
+                    if not callable(method):
+                        continue
+                    try:
+                        result = method()
+                        if hasattr(result, "__await__"):
+                            await result
+                    except Exception:
+                        _channel_logger.debug(
+                            "workspace agent cleanup failed",
+                            exc_info=True,
+                        )
+                    return
+
+            try:
+                task = asyncio.create_task(_cleanup())
+            except RuntimeError:
+                return
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        def _cache_workspace_agent(self, workspace_key: str, agent: Any) -> None:
+            previous = self._workspace_agents.pop(workspace_key, None)
+            self._workspace_agents[workspace_key] = agent
+            if previous is not None and previous is not agent:
+                self._schedule_agent_cleanup(previous)
+            while len(self._workspace_agents) > _WORKSPACE_AGENT_CACHE_LIMIT:
+                _, evicted = self._workspace_agents.popitem(last=False)
+                if evicted is not agent:
+                    self._schedule_agent_cleanup(evicted)
+
+        async def _agent_for_workspace(self, workspace_dir: str | None) -> Any:
             """Return an agent whose file tools are bound to *workspace_dir*."""
             workspace_key = _normalize_workspace_key(workspace_dir)
             current_agent = self._agent_loader.agent
@@ -556,13 +592,15 @@ def run_textual_interactive(
 
             cached = self._workspace_agents.get(workspace_key)
             if cached is not None:
+                self._workspace_agents.move_to_end(workspace_key)
                 return cached
 
-            workspace_agent = load_agent(
+            workspace_agent = await asyncio.to_thread(
+                load_agent,
                 workspace_dir=workspace_key,
                 checkpointer=self._checkpointer,
             )
-            self._workspace_agents[workspace_key] = workspace_agent
+            self._cache_workspace_agent(workspace_key, workspace_agent)
             return workspace_agent
 
         # ── CommandUI implementation ─────────────────────────
@@ -1333,7 +1371,7 @@ def run_textual_interactive(
             response = ""
             effective_thread_id = thread_id_override or self._conversation_tid
             effective_workspace_dir = workspace_dir_override or self._workspace_dir
-            stream_agent = self._agent_for_workspace(effective_workspace_dir)
+            stream_agent = await self._agent_for_workspace(effective_workspace_dir)
             runtime_registry = get_thread_runtime_registry()
             assistant_message = runtime_registry.start_assistant_message(
                 effective_thread_id
@@ -1370,6 +1408,12 @@ def run_textual_interactive(
                             await assistant_w.append_content(suffix)
 
                 _schedule_scroll()
+                if assistant_message_id:
+                    runtime_registry.finish_assistant_message(
+                        effective_thread_id,
+                        content=final_text,
+                        message_id=assistant_message_id,
+                    )
                 return final_text
 
             async def _wait_for_ask_user_or_external(
@@ -1911,6 +1955,21 @@ def run_textual_interactive(
                                         first_question.get("type", "text") or "text"
                                     )
                                     choices = first_question.get("choices", [])
+                                    normalized_choices = []
+                                    for choice in choices:
+                                        if isinstance(choice, dict):
+                                            normalized_choices.append(
+                                                {
+                                                    "value": str(
+                                                        choice.get(
+                                                            "value",
+                                                            str(choice),
+                                                        )
+                                                    )
+                                                }
+                                            )
+                                        elif isinstance(choice, str):
+                                            normalized_choices.append({"value": choice})
                                     runtime_registry.set_prompt(
                                         effective_thread_id,
                                         ask_user={
@@ -1926,16 +1985,7 @@ def run_textual_interactive(
                                                 first_question.get("required", True)
                                             ),
                                             "type": q_type,
-                                            "choices": [
-                                                {
-                                                    "value": str(
-                                                        choice.get("value", str(choice))
-                                                    )
-                                                }
-                                                for choice in choices
-                                                if isinstance(choice, dict)
-                                                or isinstance(choice, str)
-                                            ],
+                                            "choices": normalized_choices,
                                         },
                                     )
                                     from .widgets.ask_user_widget import AskUserWidget
@@ -2321,9 +2371,7 @@ def run_textual_interactive(
                         bridge.on_stream_event("stream_state", stream_state)
 
                 if not runtime_registry.snapshot(effective_thread_id).get("messages"):
-                    persisted_messages = await get_thread_messages(
-                        effective_thread_id
-                    )
+                    persisted_messages = await get_thread_messages(effective_thread_id)
                     seed_messages = []
                     for index, message in enumerate(persisted_messages):
                         role = getattr(message, "type", "")
@@ -2412,17 +2460,31 @@ def run_textual_interactive(
                 def _send_to_channel(coro, label: str, timeout: int = 15) -> None:
                     loop = _ch_mod._bus_loop
                     if not loop:
+                        close = getattr(coro, "close", None)
+                        if callable(close):
+                            close()
                         return
                     future = asyncio.run_coroutine_threadsafe(coro, loop)
-                    future.add_done_callback(
-                        lambda f: (
-                            _channel_logger.debug(
-                                f"{label} send failed: {f.exception()}"
-                            )
-                            if f.exception()
-                            else None
-                        )
+                    timeout_handle = asyncio.get_running_loop().call_later(
+                        timeout,
+                        lambda: future.cancel() if not future.done() else None,
                     )
+
+                    def _handle_send_done(f) -> None:
+                        timeout_handle.cancel()
+                        if f.cancelled():
+                            _channel_logger.debug("%s send timed out", label)
+                            return
+                        try:
+                            f.result()
+                        except Exception:
+                            _channel_logger.debug(
+                                "%s send failed",
+                                label,
+                                exc_info=True,
+                            )
+
+                    future.add_done_callback(_handle_send_done)
 
                 effective_thread_id = (
                     str((msg.metadata or {}).get("thread_id", "")).strip()

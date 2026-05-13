@@ -2675,15 +2675,26 @@ def _step_channels(config: EvoScientistConfig) -> dict[str, object]:
                 raise KeyboardInterrupt()
             updates["webui_bind_host"] = (webui_bind_host or "127.0.0.1").strip()
 
-            webui_port = questionary.text(
-                "Web UI port:",
-                default=str(getattr(config, "webui_port", 8010)),
-                style=WIZARD_STYLE,
-                qmark=f"  {QMARK}",
-            ).ask()
-            if webui_port is None:
-                raise KeyboardInterrupt()
-            updates["webui_port"] = int((webui_port or "8010").strip())
+            while True:
+                webui_port = questionary.text(
+                    "Web UI port:",
+                    default=str(getattr(config, "webui_port", 8010)),
+                    style=WIZARD_STYLE,
+                    qmark=f"  {QMARK}",
+                ).ask()
+                if webui_port is None:
+                    raise KeyboardInterrupt()
+                webui_port_text = (webui_port or "8010").strip()
+                try:
+                    parsed_webui_port = int(webui_port_text)
+                except ValueError:
+                    console.print("  [red]Port must be a number.[/red]")
+                    continue
+                if not 1 <= parsed_webui_port <= 65535:
+                    console.print("  [red]Port must be between 1 and 65535.[/red]")
+                    continue
+                updates["webui_port"] = parsed_webui_port
+                break
 
             webui_base_path = questionary.text(
                 "Web UI base path:",
@@ -2698,7 +2709,7 @@ def _step_channels(config: EvoScientistConfig) -> dict[str, object]:
                 normalized_base_path = f"/{normalized_base_path}"
             updates["webui_base_path"] = normalized_base_path or "/webui"
 
-            webui_api_key = questionary.text(
+            webui_api_key = questionary.password(
                 "Web UI API key (optional):",
                 default=str(getattr(config, "webui_api_key", "")),
                 style=WIZARD_STYLE,

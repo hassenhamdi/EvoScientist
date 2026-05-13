@@ -1191,22 +1191,29 @@ class WebUIChannel(Channel, WebhookMixin):
             )
 
         metadata = await get_thread_metadata(thread_id)
-        messages = await get_thread_messages(thread_id)
-        persisted_messages = []
-        for index, message in enumerate(messages):
-            role = _role_from_langchain_message(message)
-            if role is None:
-                continue
-            content = _text_from_langchain_message(message)
-            if not content:
-                continue
-            persisted_messages.append(
-                {
-                    "id": _stable_message_id(thread_id, role, index, content),
-                    "role": role,
-                    "content": content,
-                }
-            )
+        runtime_state = self._runtime.snapshot(thread_id)
+        if _has_live_runtime_context(runtime_state) and isinstance(
+            runtime_state.get("messages"),
+            list,
+        ):
+            persisted_messages = []
+        else:
+            messages = await get_thread_messages(thread_id)
+            persisted_messages = []
+            for index, message in enumerate(messages):
+                role = _role_from_langchain_message(message)
+                if role is None:
+                    continue
+                content = _text_from_langchain_message(message)
+                if not content:
+                    continue
+                persisted_messages.append(
+                    {
+                        "id": _stable_message_id(thread_id, role, index, content),
+                        "role": role,
+                        "content": content,
+                    }
+                )
 
         pending = await self._get_pending_run(thread_id)
         state: dict[str, Any] = {
@@ -1228,7 +1235,6 @@ class WebUIChannel(Channel, WebhookMixin):
             else:
                 state["messages"] = persisted_messages
 
-        runtime_state = self._runtime.snapshot(thread_id)
         if runtime_state:
             state["messages"] = _runtime_transcript_or_merged(
                 persisted_messages,

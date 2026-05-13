@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from typing import Any
 
 from .thread_registry import ThreadRuntimeRegistry, get_thread_runtime_registry
 
+logger = logging.getLogger(__name__)
 _RUNTIME_APPLIED_METADATA_KEY = "_evosci_runtime_applied"
 
 
@@ -64,6 +67,12 @@ def _ask_user_payload(ask_user_data: dict[str, Any]) -> dict[str, Any] | None:
     first = questions[0]
     q_type = str(first.get("type", "text") or "text")
     choices = first.get("choices", [])
+    normalized_choices = []
+    for choice in choices:
+        if isinstance(choice, dict):
+            normalized_choices.append({"value": str(choice.get("value", str(choice)))})
+        elif isinstance(choice, str):
+            normalized_choices.append({"value": choice})
     return {
         "id": f"ask_user_{uuid.uuid4().hex}",
         "title": (
@@ -74,11 +83,7 @@ def _ask_user_payload(ask_user_data: dict[str, Any]) -> dict[str, Any] | None:
         "question": str(first.get("question", "")),
         "required": bool(first.get("required", True)),
         "type": q_type,
-        "choices": [
-            {"value": str(choice.get("value", str(choice)))}
-            for choice in choices
-            if isinstance(choice, dict) or isinstance(choice, str)
-        ],
+        "choices": normalized_choices,
     }
 
 
@@ -325,7 +330,17 @@ def make_threadsafe_sender(
 
     def _send(coro: Any, _label: str, timeout: int = 15) -> None:
         if loop is None:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
             return
-        asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            logger.warning("Timed out sending channel callback: %s", _label)
+        except Exception:
+            logger.debug("Channel callback failed: %s", _label, exc_info=True)
 
     return _send
